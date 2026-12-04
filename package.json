@@ -4,8 +4,8 @@
   "description": "Success Center Digital Timesheet — Livingstone College",
   "main": "app.js",
   "scripts": {
-    "dev": "serve .",
-    "start": "serve ."
+    "dev": "node server.js",
+    "start": "node server.js"
   },
   "devDependencies": {
     "serve": "^14.2.4"

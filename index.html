@@ -26,6 +26,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&family=Inter:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
   <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -299,45 +300,104 @@
   <!-- SUBMISSION MODAL -->
   <div id="modal-success" class="modal-overlay hidden">
     <div class="modal-backdrop"></div>
-    <div class="modal-content">
-      <div style="margin: 0 auto; width: 3.5rem; height: 3.5rem; border-radius: 50%; background: rgba(79, 70, 229, 0.1); border: 1px solid rgba(79, 70, 229, 0.2); display: flex; align-items: center; justify-content: center; color: var(--color-blue-vibrant);">
-        <i data-lucide="check-circle" style="width: 1.75rem; height: 1.75rem;"></i>
-      </div>
-      <div style="margin-top: 1.25rem;">
-        <h3 style="font-family: var(--font-display); font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em;">Timesheet Finalized!</h3>
-        <p style="font-size: 0.875rem; color: var(--text-medium); margin-top: 0.5rem; line-height: 1.5;">
-          Your timesheet has been authorized and locked. Verify your email before submitting to your supervisor:
-        </p>
+    <div class="modal-content" style="max-width: 520px; transition: all 0.3s ease;">
+      
+      <!-- VIEW 1: Finalize & Send -->
+      <div id="modal-finalize-view">
+        <div style="margin: 0 auto; width: 3.5rem; height: 3.5rem; border-radius: 50%; background: rgba(79, 70, 229, 0.1); border: 1px solid rgba(79, 70, 229, 0.2); display: flex; align-items: center; justify-content: center; color: var(--color-blue-vibrant);">
+          <i data-lucide="check-circle" style="width: 1.75rem; height: 1.75rem;"></i>
+        </div>
+        <div style="margin-top: 1.25rem;">
+          <h3 style="font-family: var(--font-display); font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em;">Timesheet Finalized!</h3>
+          <p style="font-size: 0.875rem; color: var(--text-medium); margin-top: 0.5rem; line-height: 1.5;">
+            Your timesheet has been authorized and locked. Verify your email before submitting to your supervisor:
+          </p>
+        </div>
+
+        <!-- Tutor Email Input / Confirmation Box -->
+        <div style="margin-top: 1.25rem; text-align: left; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
+            <label for="modal-tutor-email" class="label-mono" style="font-size: 11px; margin-bottom: 0;">
+              Tutor Email <span style="color: #ef4444;">*</span>
+            </label>
+            <span id="modal-email-status-badge" style="font-size: 10px; font-weight: 600; color: #16a34a; background: #dcfce7; padding: 2px 8px; border-radius: 9999px; display: none;">Saved</span>
+          </div>
+          <div style="position: relative;">
+            <input type="email" id="modal-tutor-email" placeholder="tutor@livingstone.edu" class="input-flat" style="padding-left: 36px; font-size: 13px; padding-top: 9px; padding-bottom: 9px;">
+            <i data-lucide="mail" style="position: absolute; left: 11px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; color: #64748b;"></i>
+          </div>
+          <p style="font-size: 11px; color: #64748b; margin-top: 6px; line-height: 1.35; margin-bottom: 0;">
+            Saved automatically for all future entries. You will be CC'd on the submission to your supervisor.
+          </p>
+        </div>
+
+        <!-- Status / Feedback Banner (Dynamic Error or Info) -->
+        <div id="email-status-banner" style="display: none; margin-top: 1rem; text-align: left; border-radius: 10px; padding: 10px 14px; font-size: 12.5px; line-height: 1.45;"></div>
+
+        <div class="flex flex-col gap-2.5" style="margin-top: 1.25rem;">
+          <button type="button" id="btn-download-pdf" class="btn-primary w-full" style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 0.5rem; font-weight: 700;">
+            <i data-lucide="download" style="width: 1.1rem; height: 1.1rem;"></i> Download PDF Timesheet (All Weeks)
+          </button>
+          <button type="button" id="btn-send-email" class="btn-secondary w-full" style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 0.5rem; font-weight: 600;">
+            <i data-lucide="send" style="width: 1.1rem; height: 1.1rem; color: #4f46e5;"></i> Send to Boss with PDF Attachment
+          </button>
+          <button type="button" id="btn-close-modal" style="padding: 8px; background: transparent; border: none; color: var(--text-light); font-family: var(--font-body); font-weight: 600; font-size: 13px; cursor: pointer;">
+            Back to Dashboard
+          </button>
+        </div>
       </div>
 
-      <!-- Tutor Email Input / Confirmation Box -->
-      <div style="margin-top: 1.25rem; text-align: left; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px 14px;">
-        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
-          <label for="modal-tutor-email" class="label-mono" style="font-size: 11px; margin-bottom: 0;">
-            Tutor Email <span style="color: #ef4444;">*</span>
-          </label>
-          <span id="modal-email-status-badge" style="font-size: 10px; font-weight: 600; color: #16a34a; background: #dcfce7; padding: 2px 8px; border-radius: 9999px; display: none;">Saved</span>
+      <!-- VIEW 2: Confirmed Submission (Shown ONLY after email is successfully sent) -->
+      <div id="modal-submitted-view" style="display: none;">
+        <div style="margin: 0 auto; width: 3.75rem; height: 3.75rem; border-radius: 50%; background: #dcfce7; border: 2px solid #86efac; display: flex; align-items: center; justify-content: center; color: #16a34a; box-shadow: 0 0 20px rgba(34, 197, 94, 0.25);">
+          <i data-lucide="check-check" style="width: 2rem; height: 2rem;"></i>
         </div>
-        <div style="position: relative;">
-          <input type="email" id="modal-tutor-email" placeholder="tutor@livingstone.edu" class="input-flat" style="padding-left: 36px; font-size: 13px; padding-top: 9px; padding-bottom: 9px;">
-          <i data-lucide="mail" style="position: absolute; left: 11px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; color: #64748b;"></i>
+        <div style="margin-top: 1.25rem;">
+          <div style="display: inline-flex; align-items: center; gap: 6px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #15803d; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 3px 10px; border-radius: 9999px; margin-bottom: 8px;">
+            <span style="width: 6px; height: 6px; border-radius: 50%; background: #22c55e;"></span> Submission Confirmed
+          </div>
+          <h3 style="font-family: var(--font-display); font-size: 1.45rem; font-weight: 800; color: #0f172a; letter-spacing: -0.01em;">Timesheet Submitted!</h3>
+          <p style="font-size: 0.875rem; color: #475569; margin-top: 0.4rem; line-height: 1.5;">
+            Your timesheet and official PDF attachment were successfully sent to your supervisor.
+          </p>
         </div>
-        <p style="font-size: 11px; color: #64748b; margin-top: 6px; line-height: 1.35; margin-bottom: 0;">
-          Saved automatically for all future entries. You will be CC'd on the submission to your supervisor.
-        </p>
+
+        <!-- Submission Summary Receipt Card -->
+        <div style="margin-top: 1.25rem; text-align: left; background: #ffffff; border: 1.5px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.03);">
+          <div style="display: flex; flex-direction: column; gap: 8px; font-size: 12.5px;">
+            <div style="display: flex; justify-content: space-between; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px;">
+              <span style="color: #64748b;">To (Supervisor):</span>
+              <strong style="color: #0f172a;">Benjamin Davis &bull; bdavis1@livingstone.edu</strong>
+            </div>
+            <div style="display: flex; justify-content: space-between; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px;">
+              <span style="color: #64748b;">CC (Tutor Copy):</span>
+              <strong id="receipt-tutor-email" style="color: #0f172a;">--</strong>
+            </div>
+            <div style="display: flex; justify-content: space-between; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px;">
+              <span style="color: #64748b;">PDF Attachment:</span>
+              <span id="receipt-pdf-filename" style="font-family: monospace; font-size: 11px; background: #f1f5f9; padding: 2px 6px; border-radius: 4px; color: #4f46e5; font-weight: 600;">Timesheet.pdf</span>
+            </div>
+            <div style="display: flex; justify-content: space-between; border-bottom: 1px solid #f1f5f9; padding-bottom: 6px;">
+              <span style="color: #64748b;">Total Hours:</span>
+              <strong id="receipt-total-hours" style="color: #4f46e5; font-size: 14px; font-weight: 800;">0.0 Hours</strong>
+            </div>
+            <div style="display: flex; justify-content: space-between;">
+              <span style="color: #64748b;">Confirmed At:</span>
+              <span id="receipt-timestamp" style="color: #475569; font-size: 11.5px;">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex flex-col gap-2.5" style="margin-top: 1.25rem;">
+          <button type="button" id="btn-download-copy-pdf" class="btn-primary w-full" style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 0.5rem; font-weight: 700;">
+            <i data-lucide="download" style="width: 1.1rem; height: 1.1rem;"></i> Download PDF Copy
+          </button>
+          <button type="button" id="btn-done-submitted" class="btn-secondary w-full" style="padding: 10px; font-weight: 600; font-size: 13px;">
+            Return to Dashboard
+          </button>
+        </div>
       </div>
 
-      <div class="flex flex-col gap-2.5" style="margin-top: 1.25rem;">
-        <button type="button" id="btn-download-pdf" class="btn-primary w-full" style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 0.5rem; font-weight: 700;">
-          <i data-lucide="download" style="width: 1.1rem; height: 1.1rem;"></i> Download PDF Timesheet (All Weeks)
-        </button>
-        <button type="button" id="btn-send-email" class="btn-secondary w-full" style="padding: 12px; display: flex; align-items: center; justify-content: center; gap: 0.5rem; font-weight: 600;">
-          <i data-lucide="mail" style="width: 1.1rem; height: 1.1rem; color: #4f46e5;"></i> Send to Boss (Outlook)
-        </button>
-        <button type="button" id="btn-close-modal" style="padding: 8px; background: transparent; border: none; color: var(--text-light); font-family: var(--font-body); font-weight: 600; font-size: 13px; cursor: pointer;">
-          Back to Dashboard
-        </button>
-      </div>
     </div>
   </div>
 

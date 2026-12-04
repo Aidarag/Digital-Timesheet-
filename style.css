@@ -1127,10 +1127,21 @@ textarea.table-input {
 }
 
 /* -------------------------------------------------------------
- * Print Stylesheet (1:1 Visual App Mirror — All Weeks Visible)
- * ------------------------------------------------------------- */
+/* Print and PDF Export Stylesheet (1:1 Visual App Mirror — All Weeks Visible) */
 #print-layout {
   display: none;
+}
+
+#print-layout.pdf-export-mode {
+  display: block !important;
+  position: fixed !important;
+  left: 0 !important;
+  top: 0 !important;
+  width: 1100px !important;
+  background: #ffffff !important;
+  z-index: -99999 !important;
+  pointer-events: none !important;
+  overflow: visible !important;
 }
 
 @media print {
@@ -1172,15 +1183,17 @@ textarea.table-input {
   /* Reveal dedicated 1:1 print layout */
   #print-layout {
     display: block !important;
+    position: static !important;
     width: 100% !important;
     margin: 0 !important;
     padding: 0 !important;
   }
+}
 
-  .pdf-document-root {
-    width: 100% !important;
-    margin: 0 auto !important;
-  }
+.pdf-document-root {
+  width: 100% !important;
+  margin: 0 auto !important;
+}
 
   /* Each week page */
   .pdf-week-page {
@@ -1702,5 +1715,38 @@ textarea.table-input {
     gap: 4px !important;
     margin-top: 4px !important;
   }
+
+/* Spinner and Submission Alert styles */
+.btn-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(79, 70, 229, 0.25);
+  border-top-color: #4f46e5;
+  border-radius: 50%;
+  animation: spin 0.75s linear infinite;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.alert-banner-error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.alert-banner-info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+}
+
+.alert-banner-success {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
 }
 

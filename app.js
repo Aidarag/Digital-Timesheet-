@@ -9,7 +9,8 @@ let timesheetState = {
   tutorId: '',
   periodStart: '',
   periodEnd: '',
-  weeks: [], // Array of weeks, each containing 6 days (Monday to Saturday, Sundays excluded)
+  weeks: [], // Array of weeks, each containing weekdays (Monday to Friday) within the reporting period
+  entriesByDate: {}, // Preserved daily entries keyed by YYYY-MM-DD so date range changes retain matching hours
   signatures: {
     employee: '',
     supervisor: '',
@@ -72,24 +73,183 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-const DAYS_OF_WEEK = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const DAYS_OF_WEEK_FULL = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const WEEKDAY_NAMES_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAY_NAMES_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 let currentWeekIndex = 0;
 
-// Initialize 5 weeks with 6 days each (Mon-Sat, no Sundays)
-function initDefaultWeeks() {
-  timesheetState.weeks = [];
-  for (let w = 0; w < 5; w++) {
-    timesheetState.weeks.push(createEmptyWeek());
+function parseLocalDate(dateStr) {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (y < 1900 || y > 2100) return null;
+  const date = new Date(y, m - 1, d);
+  if (
+    date.getFullYear() !== y ||
+    date.getMonth() !== m - 1 ||
+    date.getDate() !== d
+  ) {
+    return null;
   }
+  return date;
+}
+
+function toISODate(date) {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function getMondayKey(date) {
+  const dow = date.getDay();
+  const offset = dow === 0 ? -6 : -(dow - 1);
+  const monday = new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
+  return toISODate(monday);
+}
+
+function getCurrentMonthPeriod() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const lastDay = new Date(year, month, 0).getDate();
+  const pad = n => String(n).padStart(2, '0');
+  return {
+    start: `${year}-${pad(month)}-01`,
+    end: `${year}-${pad(month)}-${pad(lastDay)}`
+  };
+}
+
+function hasDayEntryData(day) {
+  return Boolean(
+    day &&
+    (
+      day.in1 ||
+      day.out1 ||
+      day.in2 ||
+      day.out2 ||
+      (Number(day.hours) || 0) > 0 ||
+      day.studentName ||
+      day.studentId ||
+      day.assignment ||
+      day.notes
+    )
+  );
+}
+
+function syncDayToEntriesMap(day) {
+  if (!day || !day.date) return;
+  if (!timesheetState.entriesByDate || typeof timesheetState.entriesByDate !== 'object') {
+    timesheetState.entriesByDate = {};
+  }
+  if (hasDayEntryData(day)) {
+    timesheetState.entriesByDate[day.date] = {
+      in1: day.in1 || '',
+      out1: day.out1 || '',
+      in2: day.in2 || '',
+      out2: day.out2 || '',
+      hours: Number(day.hours) || 0,
+      studentName: day.studentName || '',
+      studentId: day.studentId || '',
+      assignment: day.assignment || '',
+      notes: day.notes || ''
+    };
+  } else {
+    delete timesheetState.entriesByDate[day.date];
+  }
+}
+
+function syncEntriesMapFromWeeks() {
+  if (!timesheetState.entriesByDate || typeof timesheetState.entriesByDate !== 'object') {
+    timesheetState.entriesByDate = {};
+  }
+  if (!Array.isArray(timesheetState.weeks)) return;
+  timesheetState.weeks.forEach(week => {
+    if (!Array.isArray(week)) return;
+    week.forEach(day => syncDayToEntriesMap(day));
+  });
+}
+
+function createDayEntry(dateObj, savedEntry) {
+  const dow = dateObj.getDay();
+  const isoDate = toISODate(dateObj);
+  const in1 = savedEntry?.in1 || '';
+  const out1 = savedEntry?.out1 || '';
+  const in2 = savedEntry?.in2 || '';
+  const out2 = savedEntry?.out2 || '';
+
+  let hours = 0;
+  if ((in1 && out1) || (in2 && out2)) {
+    const p1 = getHoursDiff(in1, out1);
+    const p2 = getHoursDiff(in2, out2);
+    hours = parseFloat((p1 + p2).toFixed(2));
+  } else if (savedEntry && typeof savedEntry.hours === 'number' && !isNaN(savedEntry.hours)) {
+    hours = parseFloat(savedEntry.hours.toFixed(2));
+  }
+
+  return {
+    dayName: WEEKDAY_NAMES_SHORT[dow],
+    dayNameFull: WEEKDAY_NAMES_FULL[dow],
+    date: isoDate,
+    in1,
+    out1,
+    in2,
+    out2,
+    hours,
+    studentName: savedEntry?.studentName || '',
+    studentId: savedEntry?.studentId || '',
+    assignment: savedEntry?.assignment || '',
+    notes: savedEntry?.notes || ''
+  };
+}
+
+function generateWeeksForPeriod(startStr, endStr, entriesByDate) {
+  const startDate = parseLocalDate(startStr);
+  const endDate = parseLocalDate(endStr);
+  if (!startDate || !endDate || endDate < startDate) {
+    return [];
+  }
+
+  const weeks = [];
+  let currentWeek = null;
+  let currentWeekKey = null;
+  const cursor = new Date(startDate);
+
+  while (cursor <= endDate) {
+    const dow = cursor.getDay();
+    // Weekdays only (Mon=1 .. Fri=5)
+    if (dow >= 1 && dow <= 5) {
+      const weekKey = getMondayKey(cursor);
+      if (weekKey !== currentWeekKey) {
+        currentWeek = [];
+        weeks.push(currentWeek);
+        currentWeekKey = weekKey;
+      }
+      const isoDate = toISODate(cursor);
+      const savedEntry = entriesByDate ? entriesByDate[isoDate] : null;
+      currentWeek.push(createDayEntry(cursor, savedEntry));
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+
+  return weeks;
+}
+
+function initDefaultReportingPeriod() {
+  const { start, end } = getCurrentMonthPeriod();
+  const startInput = document.getElementById('period-start');
+  const endInput = document.getElementById('period-end');
+  if (startInput) startInput.value = start;
+  if (endInput) endInput.value = end;
+  timesheetState.periodStart = start;
+  timesheetState.periodEnd = end;
+  syncTimesheetWithPeriod();
 }
 
 function createEmptyWeek() {
   const days = [];
-  for (let d = 0; d < DAYS_OF_WEEK.length; d++) {
+  for (let dow = 1; dow <= 5; dow++) {
     days.push({
-      dayName: DAYS_OF_WEEK[d],
-      dayNameFull: DAYS_OF_WEEK_FULL[d],
+      dayName: WEEKDAY_NAMES_SHORT[dow],
+      dayNameFull: WEEKDAY_NAMES_FULL[dow],
       date: '',
       in1: '',
       out1: '',
@@ -129,13 +289,16 @@ function getHoursDiff(inTime, outTime, rowIdForWarning) {
 }
 
 function updateDailyHours(weekIndex, dayIndex) {
-  const day = timesheetState.weeks[weekIndex][dayIndex];
+  const week = timesheetState.weeks[weekIndex];
+  if (!week || !week[dayIndex]) return;
+  const day = week[dayIndex];
   const rowLabel = `Week ${weekIndex + 1} - ${day.dayNameFull}`;
   
   const period1 = getHoursDiff(day.in1, day.out1, rowLabel);
   const period2 = getHoursDiff(day.in2, day.out2, rowLabel);
   
   day.hours = parseFloat((period1 + period2).toFixed(2));
+  syncDayToEntriesMap(day);
   
   // Recalculate and update UI labels
   recalculateTotals();
@@ -144,10 +307,17 @@ function updateDailyHours(weekIndex, dayIndex) {
 function recalculateTotals() {
   let periodTotal = 0;
   
+  if (timesheetState.weeks.length === 0) {
+    const weekFooterVal = document.getElementById('week-total-value');
+    if (weekFooterVal) {
+      weekFooterVal.innerText = '0.0 Hours';
+    }
+  }
+
   timesheetState.weeks.forEach((week, wIdx) => {
     let weekTotal = 0;
     week.forEach(day => {
-      weekTotal += day.hours;
+      weekTotal += (Number(day.hours) || 0);
     });
     
     periodTotal += weekTotal;
@@ -213,86 +383,90 @@ function formatTime12Hour(timeStr) {
   return `${hour}:${min} ${ampm}`;
 }
 
-// Date helper: autofill date inputs based on Period Start Date
-function autofillDates() {
-  const startVal = document.getElementById('period-start').value;
-  if (!startVal) return;
-  
-  // Parse date without timezone offsets
-  const [startY, startM, startD] = startVal.split('-').map(Number);
-  const baseDate = new Date(startY, startM - 1, startD);
-  
-  // Align to Monday of that week:
-  // getDay(): 0 = Sun, 1 = Mon, 2 = Tue, 3 = Wed, 4 = Thu, 5 = Fri, 6 = Sat
-  const dayOfWeek = baseDate.getDay();
-  let mondayOffset = 0;
-  if (dayOfWeek === 0) {
-    mondayOffset = 1; // Advance Sunday to Monday (Sundays are excluded)
-  } else if (dayOfWeek > 1) {
-    mondayOffset = -(dayOfWeek - 1); // Rewind to Monday of this week
+// Synchronize weeks, dates, and table directly from Reporting Period selectors
+function syncTimesheetWithPeriod(options = {}) {
+  const startInput = document.getElementById('period-start');
+  const endInput = document.getElementById('period-end');
+  const startVal = startInput ? startInput.value : (timesheetState.periodStart || '');
+  const endVal = endInput ? endInput.value : (timesheetState.periodEnd || '');
+
+  timesheetState.periodStart = startVal;
+  timesheetState.periodEnd = endVal;
+
+  // Preserve any existing working hours/session data before regenerating weeks
+  syncEntriesMapFromWeeks();
+
+  // Remember active week's calendar week key so changing end date keeps user on same week when possible
+  let activeWeekKey = null;
+  if (!options.resetWeekIndex && timesheetState.weeks[currentWeekIndex] && timesheetState.weeks[currentWeekIndex][0]?.date) {
+    const firstDateObj = parseLocalDate(timesheetState.weeks[currentWeekIndex][0].date);
+    if (firstDateObj) {
+      activeWeekKey = getMondayKey(firstDateObj);
+    }
   }
-  
-  const startingMonday = new Date(baseDate);
-  startingMonday.setDate(baseDate.getDate() + mondayOffset);
 
-  timesheetState.weeks.forEach((week, wIdx) => {
-    week.forEach((day, dIdx) => {
-      // 6 days per week: dIdx 0..5 (Mon..Sat).
-      // Week wIdx starts wIdx * 7 days after startingMonday, skipping Sunday (day offset 6).
-      const dayOffset = (wIdx * 7) + dIdx;
-      const currentDayDate = new Date(startingMonday);
-      currentDayDate.setDate(startingMonday.getDate() + dayOffset);
-      
-      const yyyy = currentDayDate.getFullYear();
-      const mm = String(currentDayDate.getMonth() + 1).padStart(2, '0');
-      const dd = String(currentDayDate.getDate()).padStart(2, '0');
-      
-      day.date = `${yyyy}-${mm}-${dd}`;
-      
-      // Update UI label if currently rendered
-      const dateLabel = document.getElementById(`date-label-${wIdx}-${dIdx}`);
-      if (dateLabel) {
-        dateLabel.innerText = formatDateString(day.date);
-      }
+  timesheetState.weeks = generateWeeksForPeriod(startVal, endVal, timesheetState.entriesByDate);
+
+  if (timesheetState.weeks.length === 0 || options.resetWeekIndex) {
+    currentWeekIndex = 0;
+  } else if (options.selectLastWeek) {
+    currentWeekIndex = timesheetState.weeks.length - 1;
+  } else if (activeWeekKey) {
+    const matchingIdx = timesheetState.weeks.findIndex(w => {
+      const d = w[0]?.date ? parseLocalDate(w[0].date) : null;
+      return d && getMondayKey(d) === activeWeekKey;
     });
-  });
+    currentWeekIndex = matchingIdx >= 0
+      ? matchingIdx
+      : Math.min(currentWeekIndex, timesheetState.weeks.length - 1);
+  } else {
+    currentWeekIndex = Math.min(currentWeekIndex, timesheetState.weeks.length - 1);
+  }
 
-  // Update Week Date Range input field for active week
+  renderWeekTabs();
+  renderDailyRows();
+  recalculateTotals();
   updateWeekStartDateField();
-  
-  // Update Reporting Period display range
   updateReportingPeriodDisplay();
+
+  if (typeof buildPrintLayout === 'function') {
+    buildPrintLayout();
+  }
 }
 
 function updateWeekStartDateField() {
   const activeWeek = timesheetState.weeks[currentWeekIndex];
   const weekStartEl = document.getElementById('week-start-date-display');
-  if (weekStartEl && activeWeek && activeWeek.length > 0) {
-    const monDate = activeWeek[0].date ? formatDateString(activeWeek[0].date) : '';
-    const satDate = activeWeek[activeWeek.length - 1].date ? formatDateString(activeWeek[activeWeek.length - 1].date) : '';
-    if (monDate && satDate) {
-      weekStartEl.innerText = `${monDate} – ${satDate}`;
-    } else if (monDate) {
-      weekStartEl.innerText = monDate;
+  if (!weekStartEl) return;
+
+  if (activeWeek && activeWeek.length > 0) {
+    const firstDate = activeWeek[0].date ? formatDateString(activeWeek[0].date) : '';
+    const lastDate = activeWeek[activeWeek.length - 1].date ? formatDateString(activeWeek[activeWeek.length - 1].date) : '';
+    if (firstDate && lastDate && firstDate !== lastDate) {
+      weekStartEl.innerText = `${firstDate} – ${lastDate}`;
+    } else if (firstDate) {
+      weekStartEl.innerText = firstDate;
     } else {
       weekStartEl.innerText = 'MM/DD/YYYY';
     }
+  } else {
+    weekStartEl.innerText = 'MM/DD/YYYY';
   }
 }
 
 function updateReportingPeriodDisplay() {
-  const start = document.getElementById('period-start').value;
-  const end = document.getElementById('period-end').value;
+  const start = document.getElementById('period-start')?.value || '';
+  const end = document.getElementById('period-end')?.value || '';
   const display = document.getElementById('reporting-period-display');
+  const periodLabel = document.getElementById('total-hours-period-label');
   
   if (start && end) {
-    const formatDate = (dateStr) => {
-      const [y, m, d] = dateStr.split('-');
-      return `${m}/${d}/${y}`;
-    };
-    display.textContent = `${formatDate(start)} – ${formatDate(end)}`;
+    const formattedRange = `${formatDateString(start)} – ${formatDateString(end)}`;
+    if (display) display.textContent = formattedRange;
+    if (periodLabel) periodLabel.textContent = formattedRange;
   } else {
-    display.textContent = 'MM/DD/YYYY';
+    if (display) display.textContent = 'MM/DD/YYYY';
+    if (periodLabel) periodLabel.textContent = 'this period';
   }
 }
 
@@ -303,22 +477,59 @@ function updateReportingPeriodDisplay() {
 function deleteWeek(wIdx) {
   if (timesheetState.weeks.length <= 1) return;
   
-  const weekTotal = timesheetState.weeks[wIdx].reduce((sum, d) => sum + d.hours, 0);
+  const removedWeek = timesheetState.weeks[wIdx];
+  const weekTotal = removedWeek.reduce((sum, d) => sum + (Number(d.hours) || 0), 0);
   if (weekTotal > 0) {
     if (!confirm(`Week ${wIdx + 1} has ${weekTotal.toFixed(1)} recorded hours. Are you sure you want to delete this week?`)) {
       return;
     }
   }
-  
+
+  // Clear deleted week's entries from preserved map
+  removedWeek.forEach(day => {
+    if (day.date && timesheetState.entriesByDate) {
+      delete timesheetState.entriesByDate[day.date];
+    }
+  });
+
+  const startInput = document.getElementById('period-start');
+  const endInput = document.getElementById('period-end');
+  const isFirst = wIdx === 0;
+  const isLast = wIdx === timesheetState.weeks.length - 1;
+
+  if (isLast && endInput && timesheetState.weeks[wIdx - 1]?.length) {
+    const prevWeek = timesheetState.weeks[wIdx - 1];
+    const newEnd = prevWeek[prevWeek.length - 1].date;
+    if (newEnd) {
+      endInput.value = newEnd;
+      syncTimesheetWithPeriod();
+      scheduleAutoSave();
+      return;
+    }
+  }
+
+  if (isFirst && startInput && timesheetState.weeks[1]?.length) {
+    const nextWeek = timesheetState.weeks[1];
+    const newStart = nextWeek[0].date;
+    if (newStart) {
+      startInput.value = newStart;
+      syncTimesheetWithPeriod();
+      scheduleAutoSave();
+      return;
+    }
+  }
+
   timesheetState.weeks.splice(wIdx, 1);
   if (currentWeekIndex >= timesheetState.weeks.length) {
     currentWeekIndex = Math.max(0, timesheetState.weeks.length - 1);
   }
   
-  autofillDates();
   renderWeekTabs();
   renderDailyRows();
   recalculateTotals();
+  updateWeekStartDateField();
+  if (typeof buildPrintLayout === 'function') buildPrintLayout();
+  scheduleAutoSave();
 }
 
 function renderWeekTabs() {
@@ -374,6 +585,12 @@ function renderWeekTabs() {
     container.appendChild(tabButton);
   });
 
+  // Update week total label for active week
+  const weekTotalLabel = document.getElementById('week-total-label');
+  if (weekTotalLabel) {
+    weekTotalLabel.innerText = totalWeeks > 0 ? `Week ${currentWeekIndex + 1} Total` : 'Weekly Total';
+  }
+
   // Update remove week button state
   const removeBtn = document.getElementById('btn-remove-week');
   if (removeBtn) {
@@ -395,10 +612,26 @@ function renderDailyRows() {
   tbody.innerHTML = '';
   
   const activeWeekDays = timesheetState.weeks[currentWeekIndex];
+  if (!activeWeekDays || activeWeekDays.length === 0) {
+    const startVal = document.getElementById('period-start')?.value || '';
+    const endVal = document.getElementById('period-end')?.value || '';
+    const startDate = parseLocalDate(startVal);
+    const endDate = parseLocalDate(endVal);
+    let emptyMessage = 'Select a Start Date and End Date to display the timesheet.';
+    if (startDate && endDate) {
+      emptyMessage = endDate < startDate
+        ? 'End Date must be on or after Start Date.'
+        : 'No weekdays (Mon–Fri) fall within the selected reporting period.';
+    }
+    const emptyTr = document.createElement('tr');
+    emptyTr.innerHTML = `<td colspan="10" style="padding: 24px 16px; text-align: center; color: var(--text-medium); font-size: 13px;">${emptyMessage}</td>`;
+    tbody.appendChild(emptyTr);
+    return;
+  }
   
   // Calculate total weekly hours first so we can show it in the rowspan cell
   let weeklyTotalSum = 0;
-  activeWeekDays.forEach(day => weeklyTotalSum += day.hours);
+  activeWeekDays.forEach(day => weeklyTotalSum += (Number(day.hours) || 0));
   
   activeWeekDays.forEach((day, dIdx) => {
     const tr = document.createElement('tr');
@@ -426,7 +659,7 @@ function renderDailyRows() {
     // 8. Total Daily Hours
     let hoursCol = `
       <td class="col-hours" data-label="Daily Hours" style="padding: 8px; text-align: center;">
-        <span style="font-family: var(--font-body); font-feature-settings: 'tnum'; font-size: 14px; font-weight: 700; color: #002060; background: rgba(79, 70, 229, 0.08); padding: 4px 10px; border-radius: 6px; display: inline-block;" id="hours-display-${currentWeekIndex}-${dIdx}">${day.hours.toFixed(1)}</span>
+        <span style="font-family: var(--font-body); font-feature-settings: 'tnum'; font-size: 14px; font-weight: 700; color: #002060; background: rgba(79, 70, 229, 0.08); padding: 4px 10px; border-radius: 6px; display: inline-block;" id="hours-display-${currentWeekIndex}-${dIdx}">${(Number(day.hours) || 0).toFixed(1)}</span>
       </td>
     `;
     
@@ -443,21 +676,21 @@ function renderDailyRows() {
     // 10. Student Name / ID column
     let studentCol = `
       <td class="col-student" data-label="Student Name / ID" style="padding: 8px;">
-        <input type="text" class="table-input" id="student-input-${currentWeekIndex}-${dIdx}" placeholder="Enter student name or ID..." value="${day.studentName || ''}">
+        <input type="text" class="table-input" id="student-input-${currentWeekIndex}-${dIdx}" placeholder="Enter student name or ID..." value="${escapeHtml(day.studentName || '')}">
       </td>
     `;
     
     // 11. Skills / Assignment(s) Worked On column
     let skillsCol = `
       <td class="col-skills" data-label="Skills / Assignments Worked On" style="padding: 8px;">
-        <textarea class="table-input py-1.5 px-2.5 text-xs h-12 min-h-[40px] resize-y leading-snug" id="skills-input-${currentWeekIndex}-${dIdx}" placeholder="Enter skills or assignments...">${day.assignment || ''}</textarea>
+        <textarea class="table-input py-1.5 px-2.5 text-xs h-12 min-h-[40px] resize-y leading-snug" id="skills-input-${currentWeekIndex}-${dIdx}" placeholder="Enter skills or assignments...">${escapeHtml(day.assignment || '')}</textarea>
       </td>
     `;
     
     // 12. Progress Notes column
     let notesCol = `
       <td class="col-notes" data-label="Progress Notes" style="padding: 8px;">
-        <textarea class="table-input py-1.5 px-2.5 text-xs h-12 min-h-[40px] resize-y leading-snug" id="notes-input-${currentWeekIndex}-${dIdx}" placeholder="Enter progress notes...">${day.notes || ''}</textarea>
+        <textarea class="table-input py-1.5 px-2.5 text-xs h-12 min-h-[40px] resize-y leading-snug" id="notes-input-${currentWeekIndex}-${dIdx}" placeholder="Enter progress notes...">${escapeHtml(day.notes || '')}</textarea>
       </td>
     `;
     
@@ -466,8 +699,12 @@ function renderDailyRows() {
     
     setupRowEvents(currentWeekIndex, dIdx);
   });
+
+  if (timesheetState.isSubmitted) {
+    updateSubmitLockState(true);
+  }
   
-  lucide.createIcons();
+  if (window.lucide) lucide.createIcons();
 }
 
 function setupRowEvents(wIdx, dIdx) {
@@ -502,6 +739,7 @@ function setupRowEvents(wIdx, dIdx) {
   if (studentInput) {
     studentInput.addEventListener('input', (e) => {
       day.studentName = e.target.value;
+      syncDayToEntriesMap(day);
       scheduleAutoSave();
     });
   }
@@ -511,6 +749,7 @@ function setupRowEvents(wIdx, dIdx) {
   if (skillsInput) {
     skillsInput.addEventListener('input', (e) => {
       day.assignment = e.target.value;
+      syncDayToEntriesMap(day);
       scheduleAutoSave();
     });
   }
@@ -520,6 +759,7 @@ function setupRowEvents(wIdx, dIdx) {
   if (notesInput) {
     notesInput.addEventListener('input', (e) => {
       day.notes = e.target.value;
+      syncDayToEntriesMap(day);
       scheduleAutoSave();
     });
   }
@@ -744,25 +984,32 @@ function executeAutoSave() {
   timesheetState.employeeName = document.getElementById('emp-name')?.value.trim() || timesheetState.employeeName || '';
   timesheetState.employeeEmail = (document.getElementById('modal-tutor-email')?.value || document.getElementById('emp-email')?.value || timesheetState.employeeEmail || '').trim();
   timesheetState.tutorId = document.getElementById('emp-id')?.value.trim() || timesheetState.tutorId || '';
-  timesheetState.periodStart = document.getElementById('period-start')?.value || timesheetState.periodStart || '';
-  timesheetState.periodEnd = document.getElementById('period-end')?.value || timesheetState.periodEnd || '';
+  const startInputEl = document.getElementById('period-start');
+  const endInputEl = document.getElementById('period-end');
+  if (startInputEl) timesheetState.periodStart = startInputEl.value;
+  if (endInputEl) timesheetState.periodEnd = endInputEl.value;
   
   timesheetState.signatureDates.employee = document.getElementById('date-employee')?.value || timesheetState.signatureDates.employee || '';
   timesheetState.signatureDates.supervisor = document.getElementById('date-supervisor')?.value || timesheetState.signatureDates.supervisor || '';
   timesheetState.signatureDates.payroll = document.getElementById('date-payroll')?.value || timesheetState.signatureDates.payroll || '';
   
   syncSignatureData();
+  syncEntriesMapFromWeeks();
   
   let totalHours = 0;
   if (timesheetState.weeks) {
     timesheetState.weeks.forEach(week => {
       week.forEach(day => {
-        totalHours += (day.hours || 0);
+        totalHours += (Number(day.hours) || 0);
       });
     });
   }
   timesheetState.totalHours = totalHours;
   timesheetState.lastSaved = new Date().toISOString();
+
+  if (typeof buildPrintLayout === 'function') {
+    buildPrintLayout();
+  }
   
   try {
     localStorage.setItem(STORAGE_KEYS.CURRENT_TIMESHEET, JSON.stringify(timesheetState));
@@ -830,16 +1077,31 @@ function restoreSavedTimesheet() {
     if (!raw) return false;
     
     const saved = JSON.parse(raw);
-    if (!saved || !saved.weeks || saved.weeks.length === 0) return false;
+    if (!saved || (!saved.weeks && !saved.periodStart && !saved.periodEnd)) return false;
     
-    timesheetState = saved;
+    timesheetState = {
+      employeeName: saved.employeeName || '',
+      employeeEmail: saved.employeeEmail || '',
+      tutorId: saved.tutorId || '',
+      periodStart: saved.periodStart || '',
+      periodEnd: saved.periodEnd || '',
+      weeks: Array.isArray(saved.weeks) ? saved.weeks : [],
+      entriesByDate: (saved.entriesByDate && typeof saved.entriesByDate === 'object') ? saved.entriesByDate : {},
+      signatures: saved.signatures || { employee: '', supervisor: '', payroll: '' },
+      signatureDates: saved.signatureDates || { employee: '', supervisor: '', payroll: '' },
+      isSubmitted: Boolean(saved.isSubmitted),
+      submittedAt: saved.submittedAt,
+      lastSaved: saved.lastSaved
+    };
     
-    // Clean up any Sundays from legacy saved weeks
-    timesheetState.weeks.forEach(week => {
-      const sunIdx = week.findIndex(d => d.dayName === 'Sun' || d.dayNameFull === 'Sunday');
-      if (sunIdx !== -1) week.splice(sunIdx, 1);
-      if (week.length > 6) week.length = 6;
-    });
+    // Preserve any legacy week entries into entriesByDate and remove weekend rows
+    timesheetState.weeks = timesheetState.weeks
+      .map(week => {
+        if (!Array.isArray(week)) return [];
+        week.forEach(day => syncDayToEntriesMap(day));
+        return week.filter(d => d.dayName !== 'Sun' && d.dayNameFull !== 'Sunday' && d.dayName !== 'Sat' && d.dayNameFull !== 'Saturday');
+      })
+      .filter(week => week.length > 0);
     
     if (document.getElementById('emp-name')) {
       document.getElementById('emp-name').value = timesheetState.employeeName || '';
@@ -871,11 +1133,17 @@ function restoreSavedTimesheet() {
     }
     
     currentWeekIndex = 0;
-    renderWeekTabs();
-    renderDailyRows();
-    recalculateTotals();
-    updateWeekStartDateField();
-    updateReportingPeriodDisplay();
+    if (parseLocalDate(timesheetState.periodStart) && parseLocalDate(timesheetState.periodEnd)) {
+      syncTimesheetWithPeriod({ resetWeekIndex: true });
+    } else if (timesheetState.weeks.length === 0) {
+      initDefaultReportingPeriod();
+    } else {
+      renderWeekTabs();
+      renderDailyRows();
+      recalculateTotals();
+      updateWeekStartDateField();
+      updateReportingPeriodDisplay();
+    }
     
     restoreCanvasSignatures();
     updateSubmitLockState(timesheetState.isSubmitted);
@@ -901,39 +1169,33 @@ function startNewMonth() {
   
   executeAutoSave();
   
-  let nextStart = '';
-  let nextEnd = '';
-  
-  if (timesheetState.periodStart) {
-    const parts = timesheetState.periodStart.split('-');
-    let year = parseInt(parts[0], 10);
-    let month = parseInt(parts[1], 10);
-    month += 1;
-    if (month > 12) {
-      month = 1;
-      year += 1;
-    }
-    const firstDay = new Date(year, month - 1, 1);
-    let dayOfWeek = firstDay.getDay();
-    let diff = (dayOfWeek === 0 ? 1 : (dayOfWeek === 1 ? 0 : 8 - dayOfWeek));
-    const firstMonday = new Date(year, month - 1, 1 + diff);
-    const lastDayOfMonth = new Date(year, month, 0);
-    
-    const pad = n => String(n).padStart(2, '0');
-    nextStart = `${year}-${pad(month)}-${pad(firstMonday.getDate())}`;
-    nextEnd = `${year}-${pad(month)}-${pad(lastDayOfMonth.getDate())}`;
+  let year;
+  let month;
+  const parsedStart = parseLocalDate(timesheetState.periodStart);
+  if (parsedStart) {
+    year = parsedStart.getFullYear();
+    month = parsedStart.getMonth() + 2; // +1 for 1-based, +1 for next month
+  } else {
+    const now = new Date();
+    year = now.getFullYear();
+    month = now.getMonth() + 2;
   }
+  if (month > 12) {
+    month = 1;
+    year += 1;
+  }
+  const lastDayOfMonth = new Date(year, month, 0).getDate();
+  const pad = n => String(n).padStart(2, '0');
+  const nextStart = `${year}-${pad(month)}-01`;
+  const nextEnd = `${year}-${pad(month)}-${pad(lastDayOfMonth)}`;
   
   timesheetState.periodStart = nextStart;
   timesheetState.periodEnd = nextEnd;
   timesheetState.isSubmitted = false;
   timesheetState.signatures = { employee: '', supervisor: '', payroll: '' };
   timesheetState.signatureDates = { employee: '', supervisor: '', payroll: '' };
-  
   timesheetState.weeks = [];
-  for (let i = 0; i < 5; i++) {
-    timesheetState.weeks.push(createEmptyWeek());
-  }
+  timesheetState.entriesByDate = {};
   currentWeekIndex = 0;
   
   if (document.getElementById('period-start')) document.getElementById('period-start').value = nextStart;
@@ -953,14 +1215,8 @@ function startNewMonth() {
     if (plEl) plEl.classList.remove('hidden');
   });
   
-  if (nextStart) autofillDates();
-  
   updateSubmitLockState(false);
-  renderWeekTabs();
-  renderDailyRows();
-  recalculateTotals();
-  updateWeekStartDateField();
-  updateReportingPeriodDisplay();
+  syncTimesheetWithPeriod({ resetWeekIndex: true });
   
   executeAutoSave();
   
@@ -1090,6 +1346,7 @@ function startNewTutor() {
     periodStart: '',
     periodEnd: '',
     weeks: [],
+    entriesByDate: {},
     signatures: { employee: '', supervisor: '', payroll: '' },
     signatureDates: { employee: '', supervisor: '', payroll: '' },
     isSubmitted: false
@@ -1116,10 +1373,7 @@ function startNewTutor() {
   });
   
   updateSubmitLockState(false);
-  initDefaultWeeks();
-  renderWeekTabs();
-  renderDailyRows();
-  recalculateTotals();
+  initDefaultReportingPeriod();
   
   executeAutoSave();
   
@@ -1161,10 +1415,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Restore saved timesheet from memory (persists table inputs, shifts, notes, profile across all sessions)
   const isRestored = restoreSavedTimesheet();
   if (!isRestored) {
-    initDefaultWeeks();
-    renderWeekTabs();
-    renderDailyRows();
-    recalculateTotals();
+    initDefaultReportingPeriod();
 
     // Restore saved tutor profile across all entries whenever the user uses the web app
     const savedProfile = getSavedTutorProfile();
@@ -1238,14 +1489,23 @@ document.addEventListener('DOMContentLoaded', () => {
     empIdInput.addEventListener('change', () => executeAutoSave());
   }
 
-  // Period Date Range Autofill Events
-  document.getElementById('period-start')?.addEventListener('change', () => {
-    autofillDates();
+  // Period Date Range Synchronization Events (Start Date & End Date)
+  const handlePeriodChange = (e) => {
+    const startVal = document.getElementById('period-start')?.value || '';
+    const endVal = document.getElementById('period-end')?.value || '';
+    if (e.type === 'input' && (!parseLocalDate(startVal) || !parseLocalDate(endVal))) {
+      return;
+    }
+    syncTimesheetWithPeriod({ resetWeekIndex: e?.target?.id === 'period-start' });
     executeAutoSave();
-  });
-  document.getElementById('period-end')?.addEventListener('change', () => {
-    updateReportingPeriodDisplay();
-    executeAutoSave();
+  };
+
+  ['period-start', 'period-end'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('change', handlePeriodChange);
+      el.addEventListener('input', handlePeriodChange);
+    }
   });
 
   // Date Signed Events
@@ -1257,13 +1517,33 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Add Week tab click
   document.getElementById('btn-add-week')?.addEventListener('click', () => {
+    const startInput = document.getElementById('period-start');
+    const endInput = document.getElementById('period-end');
+    const startDate = parseLocalDate(startInput?.value || '');
+    const endDate = parseLocalDate(endInput?.value || '');
+
+    if (startDate && endDate && endDate >= startDate) {
+      const lastWeek = timesheetState.weeks[timesheetState.weeks.length - 1];
+      const anchorStr = (lastWeek && lastWeek[lastWeek.length - 1]?.date) || endInput.value;
+      const anchorDate = parseLocalDate(anchorStr) || endDate;
+      const mondayKey = getMondayKey(anchorDate);
+      const nextMonday = parseLocalDate(mondayKey);
+      nextMonday.setDate(nextMonday.getDate() + 7);
+      const nextFriday = new Date(nextMonday);
+      nextFriday.setDate(nextMonday.getDate() + 4);
+      endInput.value = toISODate(nextFriday);
+      syncTimesheetWithPeriod({ selectLastWeek: true });
+      scheduleAutoSave();
+      return;
+    }
+
     timesheetState.weeks.push(createEmptyWeek());
     currentWeekIndex = timesheetState.weeks.length - 1;
-    autofillDates();
     renderWeekTabs();
     renderDailyRows();
     recalculateTotals();
     updateWeekStartDateField();
+    if (typeof buildPrintLayout === 'function') buildPrintLayout();
     scheduleAutoSave();
   });
 
@@ -1278,15 +1558,49 @@ document.addEventListener('DOMContentLoaded', () => {
       const confirmRemove = confirm(`Remove Week ${currentWeekIndex + 1}? Any hours entered for this week will be deleted.`);
       if (!confirmRemove) return;
 
+      const removedWeek = timesheetState.weeks[currentWeekIndex];
+      removedWeek.forEach(day => {
+        if (day.date && timesheetState.entriesByDate) {
+          delete timesheetState.entriesByDate[day.date];
+        }
+      });
+
+      const startInput = document.getElementById('period-start');
+      const endInput = document.getElementById('period-end');
+      const isFirst = currentWeekIndex === 0;
+      const isLast = currentWeekIndex === timesheetState.weeks.length - 1;
+
+      if (isLast && endInput && timesheetState.weeks[currentWeekIndex - 1]?.length) {
+        const prevWeek = timesheetState.weeks[currentWeekIndex - 1];
+        const newEnd = prevWeek[prevWeek.length - 1].date;
+        if (newEnd) {
+          endInput.value = newEnd;
+          syncTimesheetWithPeriod({ selectLastWeek: true });
+          scheduleAutoSave();
+          return;
+        }
+      }
+
+      if (isFirst && startInput && timesheetState.weeks[1]?.length) {
+        const nextWeek = timesheetState.weeks[1];
+        const newStart = nextWeek[0].date;
+        if (newStart) {
+          startInput.value = newStart;
+          syncTimesheetWithPeriod({ resetWeekIndex: true });
+          scheduleAutoSave();
+          return;
+        }
+      }
+
       timesheetState.weeks.splice(currentWeekIndex, 1);
       if (currentWeekIndex >= timesheetState.weeks.length) {
         currentWeekIndex = timesheetState.weeks.length - 1;
       }
-      autofillDates();
       renderWeekTabs();
       renderDailyRows();
       recalculateTotals();
       updateWeekStartDateField();
+      if (typeof buildPrintLayout === 'function') buildPrintLayout();
       scheduleAutoSave();
     });
   }
@@ -1323,7 +1637,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const pdfFooterBtn = document.getElementById('btn-download-pdf-footer');
   if (pdfFooterBtn) {
     pdfFooterBtn.addEventListener('click', () => {
-      generateTimesheetPDF();
+      downloadTimesheetPDFDirectly();
     });
   }
 
@@ -1342,28 +1656,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Helper to format and open Outlook mailto compose draft
-  function sendTimesheetEmail() {
-    const employeeName = document.getElementById('emp-name').value.trim() || 'Tutor';
+  // Helper to generate PDF attachment, send email to boss, CC tutor, and confirm on success
+  async function sendTimesheetEmail() {
+    const employeeName = document.getElementById('emp-name')?.value.trim() || 'Tutor';
     let tutorEmail = (document.getElementById('modal-tutor-email')?.value || document.getElementById('emp-email')?.value || localStorage.getItem(TUTOR_STORAGE_KEYS.EMAIL) || '').trim();
 
-    // Check & Ask for Tutor Email before sending to boss if missing
-    if (!tutorEmail) {
-      const prompted = prompt('Please enter your Tutor Email before sending this timesheet to your supervisor:');
-      if (!prompted || !prompted.trim()) {
-        alert('Tutor Email is required before sending the timesheet to your supervisor.');
-        const modalInput = document.getElementById('modal-tutor-email');
-        if (modalInput) {
-          modalInput.focus();
-          modalInput.style.borderColor = '#ef4444';
-        }
-        return;
-      }
-      tutorEmail = prompted.trim();
-    }
+    const statusBanner = document.getElementById('email-status-banner');
+    const sendBtn = document.getElementById('btn-send-email');
+    const downloadBtn = document.getElementById('btn-download-pdf');
+    const closeBtn = document.getElementById('btn-close-modal');
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(tutorEmail)) {
-      alert('Please provide a valid email address (e.g. tutor@livingstone.edu).');
+    // Validate Tutor Email before transmission
+    if (!tutorEmail) {
+      if (statusBanner) {
+        statusBanner.className = 'alert-banner-error';
+        statusBanner.innerHTML = '<strong>⚠️ Tutor Email Required:</strong> Please enter your Tutor Email above before sending to your supervisor.';
+        statusBanner.style.display = 'block';
+      }
       const modalInput = document.getElementById('modal-tutor-email');
       if (modalInput) {
         modalInput.focus();
@@ -1372,97 +1681,214 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    // Save and sync tutor email so it's kept for this and all other future entries
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(tutorEmail)) {
+      if (statusBanner) {
+        statusBanner.className = 'alert-banner-error';
+        statusBanner.innerHTML = '<strong>⚠️ Invalid Email:</strong> Please enter a valid email address (e.g. tutor@livingstone.edu).';
+        statusBanner.style.display = 'block';
+      }
+      const modalInput = document.getElementById('modal-tutor-email');
+      if (modalInput) {
+        modalInput.focus();
+        modalInput.style.borderColor = '#ef4444';
+      }
+      return;
+    }
+
+    // Save and sync tutor email
     saveTutorEmail(tutorEmail);
 
-    const tutorId = document.getElementById('emp-id').value.trim() || 'N/A';
-    const position = document.getElementById('emp-position').value.trim() || 'Tutor';
-    const department = document.getElementById('emp-dept').value.trim() || 'Academic Support Center';
-    const startPeriod = document.getElementById('period-start').value || 'N/A';
-    const endPeriod = document.getElementById('period-end').value || 'N/A';
-
-    // Construct Subject
-    const subject = `[Timesheet Submission] ${employeeName} (${tutorEmail}) - Tutor (${startPeriod} to ${endPeriod})`;
+    const tutorId = document.getElementById('emp-id')?.value.trim() || 'N/A';
+    const position = document.getElementById('emp-position')?.value.trim() || 'Tutor';
+    const department = document.getElementById('emp-dept')?.value.trim() || 'Academic Support Center';
+    const periodStart = document.getElementById('period-start')?.value || 'N/A';
+    const periodEnd = document.getElementById('period-end')?.value || 'N/A';
+    const periodDisplay = (periodStart !== 'N/A' && periodEnd !== 'N/A')
+      ? `${formatDateString(periodStart)} – ${formatDateString(periodEnd)}`
+      : 'Not Specified';
 
     // Calculate totals dynamically for all weeks
-    let weekTotals = [];
     let grandTotal = 0;
-    timesheetState.weeks.forEach((week) => {
-      let weekSum = 0;
+    timesheetState.weeks.forEach(week => {
       week.forEach(day => {
-        const p1 = getHoursDiff(day.in1, day.out1);
-        const p2 = getHoursDiff(day.in2, day.out2);
-        weekSum += (p1 + p2);
+        grandTotal += (day.hours || 0);
       });
-      weekTotals.push(weekSum);
-      grandTotal += weekSum;
     });
 
-    // Construct Body Text
-    let body = `LIVINGSTONE COLLEGE - TUTOR TIMESHEET\n`;
-    body += `MONTHLY TIMESHEET SUBMISSION\n`;
-    body += `==============================================\n\n`;
-    body += `TUTOR DETAILS:\n`;
-    body += `- Name: ${employeeName}\n`;
-    body += `- Email: ${tutorEmail}\n`;
-    body += `- Tutor ID: ${tutorId}\n`;
-    body += `- Position: ${position}\n`;
-    body += `- Department: ${department}\n`;
-    body += `- Reporting Period: ${startPeriod} to ${endPeriod}\n\n`;
-    
-    body += `HOURS SUMMARY BY WEEK:\n`;
-    weekTotals.forEach((total, idx) => {
-      body += `- Week ${idx + 1}: ${total.toFixed(1)} Hours\n`;
-    });
-    body += `- GRAND TOTAL HOURS: ${grandTotal.toFixed(1)} Hours\n\n`;
+    const sigDate = timesheetState.signatureDates.employee
+      ? formatDateString(timesheetState.signatureDates.employee)
+      : formatDateString(new Date().toISOString().split('T')[0]);
 
-    body += `DAILY LOG DETAILS & TUTORING SESSIONS (MON-SAT):\n`;
-    body += `----------------------------------------------\n`;
-    timesheetState.weeks.forEach((week, wIdx) => {
-      body += `\n[WEEK ${wIdx + 1}]\n`;
-      let weekHasLogs = false;
-      week.forEach(day => {
-        const p1 = getHoursDiff(day.in1, day.out1);
-        const p2 = getHoursDiff(day.in2, day.out2);
-        const totalDayHours = p1 + p2;
-        
-        // If there are hours worked or a student session, log it
-        if (totalDayHours > 0 || day.studentName || day.assignment || day.notes) {
-          weekHasLogs = true;
-          const formattedDate = day.date ? formatDateString(day.date) : 'N/A';
-          body += `- ${day.dayNameFull} (${formattedDate}):\n`;
-          if (totalDayHours > 0) {
-            body += `  * Hours Logged: ${totalDayHours.toFixed(1)} Hours (Shift 1: ${day.in1 || '--'} to ${day.out1 || '--'} | Shift 2: ${day.in2 || '--'} to ${day.out2 || '--'})\n`;
-          }
-          if (day.studentName || day.assignment || day.notes) {
-            body += `  * Tutoring Session:\n`;
-            body += `    + Student: ${day.studentName || 'N/A'}\n`;
-            body += `      Skills Worked On: ${day.assignment || 'N/A'}\n`;
-            body += `      Progress Notes: ${day.notes || 'N/A'}\n`;
-          }
-        }
-      });
-      if (!weekHasLogs) {
-        body += `  (No hours or sessions logged for this week)\n`;
+    const subject = `[Timesheet Submission] ${employeeName} (${tutorEmail}) - Tutor (${periodDisplay})`;
+
+    // Short, professional email body (HTML)
+    const emailHtml = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; line-height: 1.5; padding: 24px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; max-width: 600px;">
+        <div style="border-bottom: 2px solid #4f46e5; padding-bottom: 12px; margin-bottom: 18px;">
+          <h2 style="margin: 0; font-size: 1.25rem; color: #002060;">Livingstone College &bull; Success Center</h2>
+        </div>
+        <p style="font-size: 15px; margin-top: 0;">Hello Mr. Davis,</p>
+        <p style="font-size: 14px; color: #334155;">
+          Please find attached my official completed and digitally authorized timesheet for the reporting period <strong>${periodDisplay}</strong>.
+        </p>
+        <div style="background: #f8fafc; border-radius: 8px; padding: 14px 18px; margin: 18px 0; border-left: 4px solid #4f46e5;">
+          <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+            <tr>
+              <td style="padding: 3px 0; color: #64748b; width: 38%;">Tutor Name:</td>
+              <td style="padding: 3px 0; font-weight: 600; color: #0f172a;">${escapeHtml(employeeName)}</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; color: #64748b;">Tutor ID:</td>
+              <td style="padding: 3px 0; font-weight: 600; color: #0f172a;">${escapeHtml(tutorId)}</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; color: #64748b;">Position &amp; Dept:</td>
+              <td style="padding: 3px 0; font-weight: 600; color: #0f172a;">${escapeHtml(position)} &bull; ${escapeHtml(department)}</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; color: #64748b;">Reporting Period:</td>
+              <td style="padding: 3px 0; font-weight: 600; color: #0f172a;">${periodDisplay}</td>
+            </tr>
+            <tr>
+              <td style="padding: 6px 0 2px 0; color: #64748b;">Total Hours Logged:</td>
+              <td style="padding: 6px 0 2px 0; font-size: 15px; font-weight: 800; color: #4f46e5;">${grandTotal.toFixed(1)} Hours</td>
+            </tr>
+            <tr>
+              <td style="padding: 3px 0; color: #64748b;">Tutor Signature:</td>
+              <td style="padding: 3px 0; font-weight: 600; color: #16a34a;">Authorized &amp; Signed (${sigDate})</td>
+            </tr>
+          </table>
+        </div>
+        <p style="font-size: 13px; color: #64748b; margin-bottom: 20px;">
+          The complete multi-page document with daily shift logs, tutoring sessions, and authorized signatures is attached as a PDF.
+        </p>
+        <p style="font-size: 14px; margin-bottom: 0;">
+          Thank you,<br>
+          <strong>${escapeHtml(employeeName)}</strong><br>
+          <span style="font-size: 12px; color: #64748b;">${escapeHtml(tutorEmail)}</span>
+        </p>
+      </div>
+    `;
+
+    // Short plaintext fallback
+    const emailText = `Hello Mr. Davis,
+
+Please find attached my official completed and digitally authorized timesheet for the reporting period ${periodDisplay}.
+
+- Tutor Name: ${employeeName} (ID: ${tutorId})
+- Position: ${position} | Department: ${department}
+- Reporting Period: ${periodDisplay}
+- Total Hours Logged: ${grandTotal.toFixed(1)} Hours
+- Status: Digitally Signed by Tutor (${sigDate})
+
+The complete multi-page document with all daily shift records, student sessions, and signatures is attached as a PDF.
+
+Thank you,
+${employeeName}
+${tutorEmail}`;
+
+    // Update UI into Loading State
+    if (statusBanner) {
+      statusBanner.style.display = 'none';
+      statusBanner.className = '';
+      statusBanner.innerHTML = '';
+    }
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.innerHTML = '<span class="btn-spinner"></span> Generating Timesheet PDF...';
+    }
+    if (downloadBtn) downloadBtn.disabled = true;
+    if (closeBtn) closeBtn.disabled = true;
+
+    try {
+      // 1. Generate full timesheet PDF document matching download design & colors
+      const pdfDoc = await generateTimesheetPDFDocument();
+
+      // 2. Update button label to indicate email transmission
+      if (sendBtn) {
+        sendBtn.innerHTML = '<span class="btn-spinner"></span> Sending to Supervisor (Benjamin Davis)...';
       }
-    });
 
-    body += `\n==============================================\n`;
-    body += `SIGNATURE METADATA:\n`;
-    body += `- Tutor Signature: SIGNED (Authorized Date: ${timesheetState.signatureDates.employee || 'N/A'})\n`;
-    if (timesheetState.signatures.supervisor) {
-      body += `- Supervisor Signature: SIGNED (Authorized Date: ${timesheetState.signatureDates.supervisor || 'N/A'})\n`;
-    }
-    if (timesheetState.signatures.payroll) {
-      body += `- Payroll Signature: SIGNED (Authorized Date: ${timesheetState.signatureDates.payroll || 'N/A'})\n`;
-    }
-    body += `\nSubmitted on: ${new Date().toLocaleString()}\n`;
+      // 3. Send via Serverless API endpoint
+      const response = await fetch('/api/send-timesheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: 'bdavis1@livingstone.edu',
+          cc: tutorEmail,
+          tutorName: employeeName,
+          tutorEmail: tutorEmail,
+          tutorId: tutorId,
+          position: position,
+          dept: department,
+          periodDisplay: periodDisplay,
+          totalHours: grandTotal,
+          sigDate: sigDate,
+          subject: subject,
+          html: emailHtml,
+          text: emailText,
+          pdfBase64: pdfDoc.base64Data,
+          pdfFilename: pdfDoc.filename
+        })
+      });
 
-    // Encode Mailto Link: Sent to boss bdavis1@livingstone.edu with Tutor CC'd
-    const mailtoUrl = `mailto:bdavis1@livingstone.edu?cc=${encodeURIComponent(tutorEmail)}&subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-    
-    // Trigger open default mail client
-    window.location.href = mailtoUrl;
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || `Server responded with status ${response.status}`);
+      }
+
+      // 4. CONFIRM SUBMISSION ONLY AFTER SUCCESSFUL SEND
+      timesheetState.isSubmitted = true;
+      timesheetState.submittedAt = result.timestamp || new Date().toISOString();
+      executeAutoSave();
+
+      // Switch to Confirmed Submission View
+      const finalizeView = document.getElementById('modal-finalize-view');
+      const submittedView = document.getElementById('modal-submitted-view');
+      if (finalizeView) finalizeView.style.display = 'none';
+      if (submittedView) submittedView.style.display = 'block';
+
+      // Populate Receipt Details
+      const receiptTutorEmail = document.getElementById('receipt-tutor-email');
+      const receiptPdfFilename = document.getElementById('receipt-pdf-filename');
+      const receiptTotalHours = document.getElementById('receipt-total-hours');
+      const receiptTimestamp = document.getElementById('receipt-timestamp');
+
+      if (receiptTutorEmail) receiptTutorEmail.textContent = tutorEmail;
+      if (receiptPdfFilename) receiptPdfFilename.textContent = pdfDoc.filename;
+      if (receiptTotalHours) receiptTotalHours.textContent = `${grandTotal.toFixed(1)} Hours`;
+      if (receiptTimestamp) receiptTimestamp.textContent = new Date(result.timestamp || Date.now()).toLocaleString();
+
+      if (window.lucide) {
+        lucide.createIcons();
+      }
+
+    } catch (err) {
+      console.error('Timesheet transmission failed:', err);
+      // Re-enable buttons
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.innerHTML = '<i data-lucide="send" style="width: 1.1rem; height: 1.1rem; color: #4f46e5;"></i> Send to Boss with PDF Attachment';
+      }
+      if (downloadBtn) downloadBtn.disabled = false;
+      if (closeBtn) closeBtn.disabled = false;
+
+      if (window.lucide) {
+        lucide.createIcons();
+      }
+
+      if (statusBanner) {
+        statusBanner.className = 'alert-banner-error';
+        statusBanner.innerHTML = `
+          <strong>⚠️ Submission Failed:</strong> ${escapeHtml(err.message || 'Unable to deliver timesheet email.')}<br>
+          <small style="margin-top: 5px; display: block; color: #7f1d1d;">
+            Your timesheet has <strong>NOT</strong> been submitted yet. Please check your connection or contact your administrator. You can also download the PDF directly using the button above.
+          </small>
+        `;
+        statusBanner.style.display = 'block';
+      }
+    }
   }
 
   // Form Submit validation checks
@@ -1530,362 +1956,192 @@ document.addEventListener('DOMContentLoaded', () => {
     const badge = document.getElementById('modal-email-status-badge');
     if (badge) badge.style.display = 'inline-block';
 
+    // Reset views: Show finalize view, hide submitted view
+    const finalizeView = document.getElementById('modal-finalize-view');
+    const submittedView = document.getElementById('modal-submitted-view');
+    if (finalizeView) finalizeView.style.display = 'block';
+    if (submittedView) submittedView.style.display = 'none';
+
+    // Clear any previous status banner
+    const statusBanner = document.getElementById('email-status-banner');
+    if (statusBanner) {
+      statusBanner.style.display = 'none';
+      statusBanner.className = '';
+      statusBanner.innerHTML = '';
+    }
+
+    const sendBtn = document.getElementById('btn-send-email');
+    if (sendBtn) {
+      sendBtn.disabled = false;
+      sendBtn.innerHTML = '<i data-lucide="send" style="width: 1.1rem; height: 1.1rem; color: #4f46e5;"></i> Send to Boss with PDF Attachment';
+    }
+    const downloadBtn = document.getElementById('btn-download-pdf');
+    if (downloadBtn) downloadBtn.disabled = false;
+    const closeBtn = document.getElementById('btn-close-modal');
+    if (closeBtn) closeBtn.disabled = false;
+
+    if (window.lucide) {
+      lucide.createIcons();
+    }
+
     document.getElementById('modal-success').classList.remove('hidden');
   });
 
   // Success Modal Actions
   document.getElementById('btn-send-email').addEventListener('click', () => {
-    // Generate the official PDF timesheet document first so tutor can save/attach it
-    generateTimesheetPDF();
-    setTimeout(() => {
-      sendTimesheetEmail();
-    }, 500);
+    sendTimesheetEmail();
   });
 
   document.getElementById('btn-download-pdf').addEventListener('click', () => {
-    generateTimesheetPDF();
+    downloadTimesheetPDFDirectly();
+  });
+
+  document.getElementById('btn-download-copy-pdf')?.addEventListener('click', () => {
+    downloadTimesheetPDFDirectly();
+  });
+
+  document.getElementById('btn-done-submitted')?.addEventListener('click', () => {
+    document.getElementById('modal-success').classList.add('hidden');
   });
 
   document.getElementById('btn-close-modal').addEventListener('click', () => {
     document.getElementById('modal-success').classList.add('hidden');
   });
 
-  // Multi-page PDF / Print Layout Generator — 1:1 Visual App Mirror with All Weeks Visible
-  function buildPrintLayout() {
-    syncSignatureData();
+  // Multi-page Institutional PDF Document Generator (Letter Landscape)
+  async function generateTimesheetPDFDocument() {
+    buildPrintLayout();
     const printLayout = document.getElementById('print-layout');
-    if (!printLayout) return;
+    if (!printLayout) throw new Error('Print layout element (#print-layout) was not found.');
 
-    const empName = document.getElementById('emp-name')?.value.trim() || 'Student Tutor';
-    const empEmail = document.getElementById('emp-email')?.value.trim() || localStorage.getItem(TUTOR_STORAGE_KEYS.EMAIL) || '';
-    const empId = document.getElementById('emp-id')?.value.trim() || 'N/A';
-    const position = document.getElementById('emp-position')?.value.trim() || 'Tutor';
-    const dept = document.getElementById('emp-dept')?.value.trim() || 'Success Center';
-    const periodStart = document.getElementById('period-start')?.value || '';
-    const periodEnd = document.getElementById('period-end')?.value || '';
-    const periodDisplay = (periodStart && periodEnd) 
-      ? `${formatDateString(periodStart)} – ${formatDateString(periodEnd)}`
-      : 'Not Specified';
+    // Reveal print layout in export mode so html2canvas can compute geometry and layout
+    printLayout.classList.add('pdf-export-mode');
 
-    // Calculate totals for all weeks
-    let weekSums = [];
-    let grandTotal = 0;
-    timesheetState.weeks.forEach(week => {
-      let wSum = 0;
-      week.forEach(day => {
-        wSum += (day.hours || 0);
-      });
-      weekSums.push(wSum);
-      grandTotal += wSum;
-    });
-
-    const employeeSig = timesheetState.signatures.employee;
-    const supervisorSig = timesheetState.signatures.supervisor;
-    const payrollSig = timesheetState.signatures.payroll;
-    const employeeSigDate = timesheetState.signatureDates.employee;
-    const supervisorSigDate = timesheetState.signatureDates.supervisor;
-    const payrollSigDate = timesheetState.signatureDates.payroll;
-
-    const totalWeeks = timesheetState.weeks.length;
-    let html = '<div class="pdf-document-root">';
-
-    timesheetState.weeks.forEach((week, wIdx) => {
-      const weekNum = wIdx + 1;
-      const weekTotal = weekSums[wIdx] || 0;
-      const firstDayDate = week[0].date ? formatDateString(week[0].date) : '';
-      const lastDayDate = week[week.length - 1].date ? formatDateString(week[week.length - 1].date) : '';
-      const weekDateRange = (firstDayDate && lastDayDate) ? `${firstDayDate} – ${lastDayDate}` : `Week ${weekNum}`;
-      const isFirstPage = (wIdx === 0);
-      const isLastPage = (wIdx === totalWeeks - 1);
-
-      // Tab pills row showing all weeks
-      let pillsHtml = '';
-      timesheetState.weeks.forEach((_, pIdx) => {
-        const pSum = weekSums[pIdx] || 0;
-        const isActive = (pIdx === wIdx);
-        pillsHtml += `
-          <div class="pdf-tab-pill ${isActive ? 'active' : ''}">
-            <span>Week ${pIdx + 1}</span>
-            <span class="pdf-tab-pill-badge">${pSum.toFixed(1)}h</span>
-          </div>
-        `;
-      });
-
-      // Build table rows
-      let rowsHtml = '';
-      week.forEach((day, dIdx) => {
-        const formattedDate = day.date ? formatDateString(day.date) : '';
-        const in1Formatted = formatTime12Hour(day.in1);
-        const out1Formatted = formatTime12Hour(day.out1);
-        const in2Formatted = formatTime12Hour(day.in2);
-        const out2Formatted = formatTime12Hour(day.out2);
-        const hoursStr = (day.hours || 0).toFixed(1);
-        const student = escapeHtml(day.studentName || '');
-        const assignment = escapeHtml(day.assignment || '');
-        const notes = escapeHtml(day.notes || '');
-
-        let weeklyCell = '';
-        if (dIdx === 0) {
-          weeklyCell = `
-            <td rowspan="${week.length}" class="pdf-weekly-total-cell">
-              <div class="pdf-weekly-badge">
-                ${weekTotal.toFixed(1)}
-              </div>
-            </td>
-          `;
-        }
-
-        rowsHtml += `
-          <tr>
-            <td class="pdf-cell-date">
-              <div class="pdf-date-day">${day.dayName}</div>
-              <div class="pdf-date-val">${formattedDate}</div>
-            </td>
-            <td class="pdf-shift-cell">
-              <div class="pdf-shift-box ${!in1Formatted ? 'empty' : ''}">${in1Formatted || '&nbsp;'}</div>
-            </td>
-            <td class="pdf-shift-cell">
-              <div class="pdf-shift-box ${!out1Formatted ? 'empty' : ''}">${out1Formatted || '&nbsp;'}</div>
-            </td>
-            <td class="pdf-shift-cell">
-              <div class="pdf-shift-box ${!in2Formatted ? 'empty' : ''}">${in2Formatted || '&nbsp;'}</div>
-            </td>
-            <td class="pdf-shift-cell">
-              <div class="pdf-shift-box ${!out2Formatted ? 'empty' : ''}">${out2Formatted || '&nbsp;'}</div>
-            </td>
-            <td class="pdf-hours-cell">
-              <div class="pdf-daily-pill">${hoursStr}</div>
-            </td>
-            ${weeklyCell}
-            <td class="pdf-text-cell">
-              <div class="pdf-text-box ${!student ? 'placeholder' : ''}">${student || 'Enter student name or ID...'}</div>
-            </td>
-            <td class="pdf-text-cell">
-              <div class="pdf-text-box ${!assignment ? 'placeholder' : ''}">${assignment || 'Enter skills or assignments...'}</div>
-            </td>
-            <td class="pdf-text-cell">
-              <div class="pdf-text-box ${!notes ? 'placeholder' : ''}">${notes || 'Enter progress notes...'}</div>
-            </td>
-          </tr>
-        `;
-      });
-
-      html += `
-        <div class="pdf-week-page" id="pdf-page-week-${weekNum}">
-          <div>
-            <!-- Top App Brand Navigation -->
-            <div class="pdf-nav-bar">
-              <div class="pdf-nav-brand">
-                <img src="logo-192.png" alt="Logo" class="pdf-nav-logo">
-                <div class="pdf-nav-text">
-                  <h1>Success Center</h1>
-                  <span>Digital Timesheet</span>
-                </div>
-              </div>
-              <div class="pdf-page-indicator">
-                WEEK ${weekNum} OF ${totalWeeks} &bull; ${escapeHtml(empName)}
-              </div>
-            </div>
-
-            ${isFirstPage ? `
-              <!-- Hero Section -->
-              <div class="pdf-hero-section">
-                <h2 class="pdf-hero-title">Monthly <span>Timesheet</span></h2>
-                <p class="pdf-hero-subtitle">Track and record your working hours and sessions.</p>
-              </div>
-
-              <!-- Two Glass Cards: Tutor Info + Reporting Period -->
-              <div class="pdf-cards-grid">
-                <!-- Tutor Information Card -->
-                <div class="pdf-glass-card">
-                  <div class="pdf-section-label">
-                    <i data-lucide="user"></i> Tutor Information
-                  </div>
-                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-                    <div>
-                      <span class="pdf-label-mono">Tutor Name</span>
-                      <div class="pdf-input-box">${escapeHtml(empName)}</div>
-                    </div>
-                    <div>
-                      <span class="pdf-label-mono">Tutor Email</span>
-                      <div class="pdf-input-box">${escapeHtml(empEmail || 'N/A')}</div>
-                    </div>
-                    <div>
-                      <span class="pdf-label-mono">Tutor ID</span>
-                      <div class="pdf-input-box">${escapeHtml(empId)}</div>
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
-                      <div>
-                        <span class="pdf-label-mono">Position</span>
-                        <div class="pdf-input-box readonly-box">${escapeHtml(position)}</div>
-                      </div>
-                      <div>
-                        <span class="pdf-label-mono">Department</span>
-                        <div class="pdf-input-box readonly-box">${escapeHtml(dept)}</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Reporting Period Card -->
-                <div class="pdf-glass-card">
-                  <div class="pdf-section-label">
-                    <i data-lucide="calendar-range"></i> Reporting Period
-                  </div>
-                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-                    <div>
-                      <span class="pdf-label-mono">Start Date</span>
-                      <div class="pdf-input-box">${periodStart ? formatDisplayDate(periodStart) : 'Not specified'}</div>
-                    </div>
-                    <div>
-                      <span class="pdf-label-mono">End Date</span>
-                      <div class="pdf-input-box">${periodEnd ? formatDisplayDate(periodEnd) : 'Not specified'}</div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ` : `
-              <!-- Compact Meta Bar for Subsequent Pages -->
-              <div class="pdf-subpage-header">
-                <div>
-                  <span style="font-weight: 600; color: #475569;">Tutor:</span>
-                  <strong>${escapeHtml(empName)}</strong> <span style="color: #64748b;">(ID: ${escapeHtml(empId)})</span>
-                </div>
-                <div>
-                  <span style="font-weight: 600; color: #475569;">Reporting Period:</span>
-                  <strong>${periodDisplay}</strong>
-                </div>
-                <div>
-                  <span style="font-weight: 600; color: #475569;">Department:</span>
-                  <strong>${escapeHtml(dept)}</strong>
-                </div>
-              </div>
-            `}
-
-            <!-- Main Spreadsheet Card for This Week -->
-            <div class="pdf-table-card">
-              <!-- Week Tabs Header -->
-              <div class="pdf-tab-header">
-                <div class="pdf-tab-pills-row">
-                  ${pillsHtml}
-                </div>
-                <div class="pdf-week-start-date">
-                  <i data-lucide="calendar" style="width: 13px; height: 13px; color: #4f46e5;"></i>
-                  <span>Week Start Date: <strong>${weekDateRange}</strong></span>
-                </div>
-              </div>
-
-              <!-- Spreadsheet Table -->
-              <table class="pdf-table">
-                <thead>
-                  <tr>
-                    <th style="width: 7.5%;">Date</th>
-                    <th style="width: 5%;">In</th>
-                    <th style="width: 5%;">Out</th>
-                    <th style="width: 5%;">In</th>
-                    <th style="width: 5%;">Out</th>
-                    <th style="width: 6.5%;">Daily Hours</th>
-                    <th style="width: 6.8%;">Weekly Total</th>
-                    <th style="width: 18%;">Student Name / ID</th>
-                    <th style="width: 20.6%;">Skills / Assignments Worked On</th>
-                    <th style="width: 20.6%;">Progress Notes</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${rowsHtml}
-                </tbody>
-              </table>
-
-              <!-- Weekly Total Footer -->
-              <div class="pdf-week-footer">
-                <span class="pdf-week-footer-label">Weekly Total</span>
-                <span class="pdf-week-footer-value">${weekTotal.toFixed(1)} Hours</span>
-              </div>
-            </div>
-          </div>
-
-          ${isLastPage ? `
-            <!-- Bottom Row on Final Page: Total Hours + 3 Signatures -->
-            <div>
-              <div class="pdf-bottom-row">
-                <!-- Total Hours Card -->
-                <div class="pdf-total-hours-card">
-                  <div class="pdf-total-hours-icon">
-                    <i data-lucide="trending-up" style="width: 1.25rem; height: 1.25rem;"></i>
-                  </div>
-                  <div>
-                    <span class="pdf-label-mono" style="color: #4f46e5; margin-bottom: 2px;">Total Hours This Period</span>
-                    <div style="font-family: var(--font-display), sans-serif; font-size: 1.45rem; font-weight: 800; color: #0f172a; line-height: 1.1;">
-                      ${grandTotal.toFixed(1)} <span style="font-size: 0.85rem; font-weight: 600; color: #64748b;">Hours</span>
-                    </div>
-                    <div style="font-size: 10px; color: #64748b; margin-top: 2px;">Reporting: ${periodDisplay}</div>
-                  </div>
-                </div>
-
-                <!-- Tutor Signature Card -->
-                <div class="pdf-sig-card">
-                  <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
-                    <i data-lucide="edit-3"></i> Tutor Signature
-                  </div>
-                  <div class="pdf-sig-canvas-box">
-                    ${employeeSig ? `<img src="${employeeSig}" class="pdf-sig-img" alt="Tutor Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
-                  </div>
-                  <div class="pdf-sig-date-row">
-                    <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
-                    <strong style="color: #0f172a;">${employeeSigDate ? formatDateString(employeeSigDate) : '________________'}</strong>
-                  </div>
-                </div>
-
-                <!-- Supervisor Signature Card -->
-                <div class="pdf-sig-card">
-                  <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
-                    <i data-lucide="user-check"></i> Supervisor Signature
-                  </div>
-                  <div class="pdf-sig-canvas-box">
-                    ${supervisorSig ? `<img src="${supervisorSig}" class="pdf-sig-img" alt="Supervisor Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
-                  </div>
-                  <div class="pdf-sig-date-row">
-                    <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
-                    <strong style="color: #0f172a;">${supervisorSigDate ? formatDateString(supervisorSigDate) : '________________'}</strong>
-                  </div>
-                </div>
-
-                <!-- Payroll Signature Card -->
-                <div class="pdf-sig-card">
-                  <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
-                    <i data-lucide="shield-check"></i> Payroll Signature
-                  </div>
-                  <div class="pdf-sig-canvas-box">
-                    ${payrollSig ? `<img src="${payrollSig}" class="pdf-sig-img" alt="Payroll Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
-                  </div>
-                  <div class="pdf-sig-date-row">
-                    <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
-                    <strong style="color: #0f172a;">${payrollSigDate ? formatDateString(payrollSigDate) : '________________'}</strong>
-                  </div>
-                </div>
-              </div>
-
-              <!-- Footer Note -->
-              <div class="pdf-doc-footer-note">
-                <i data-lucide="lock" style="width: 11px; height: 11px;"></i>
-                <span>Your timesheet will be reviewed before final approval &bull; Livingstone College Student Success Center</span>
-              </div>
-            </div>
-          ` : `
-            <!-- Page Number on Intermediate Pages -->
-            <div style="font-size: 10px; color: #94a3b8; text-align: right; padding-top: 4px;">
-              Page ${weekNum} of ${totalWeeks} &bull; Livingstone College Student Success Center
-            </div>
-          `}
-        </div>
-      `;
-    });
-
-    html += '</div>';
-
-    printLayout.innerHTML = html;
     if (window.lucide) {
       lucide.createIcons();
+    }
+
+    // Wait for DOM paint and logo/images to be decoded
+    const images = printLayout.querySelectorAll('img');
+    await Promise.all(Array.from(images).map(img => {
+      if (img.complete) return Promise.resolve();
+      return new Promise(res => {
+        img.onload = res;
+        img.onerror = res;
+      });
+    }));
+
+    await new Promise(resolve => setTimeout(resolve, 150));
+
+    const weekPages = printLayout.querySelectorAll('.pdf-week-page');
+    if (!weekPages || weekPages.length === 0) {
+      printLayout.classList.remove('pdf-export-mode');
+      throw new Error('No timesheet week pages available.');
+    }
+
+    const jsPDF = (window.jspdf && window.jspdf.jsPDF) || window.jsPDF;
+    if (!jsPDF || !window.html2canvas) {
+      printLayout.classList.remove('pdf-export-mode');
+      throw new Error('PDF generator libraries (jsPDF/html2canvas) are not loaded.');
+    }
+
+    // Letter landscape: 279.4mm x 215.9mm
+    const pdf = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'letter',
+      compress: true
+    });
+
+    const pageWidth = 279.4;
+    const pageHeight = 215.9;
+    const marginX = 8;
+    const marginY = 6;
+    const targetW = pageWidth - (marginX * 2);  // 263.4 mm
+    const targetH = pageHeight - (marginY * 2); // 203.9 mm
+
+    for (let i = 0; i < weekPages.length; i++) {
+      const pageEl = weekPages[i];
+      const canvas = await window.html2canvas(pageEl, {
+        scale: 2,
+        useCORS: true,
+        logging: false,
+        backgroundColor: '#ffffff',
+        windowWidth: 1100
+      });
+
+      const imgData = canvas.toDataURL('image/jpeg', 0.95);
+      const canvasAspect = canvas.height / canvas.width;
+      let renderW = targetW;
+      let renderH = targetW * canvasAspect;
+
+      if (renderH > targetH) {
+        renderH = targetH;
+        renderW = targetH / canvasAspect;
+      }
+
+      const posX = marginX + ((targetW - renderW) / 2);
+      const posY = marginY;
+
+      if (i > 0) {
+        pdf.addPage('letter', 'landscape');
+      }
+
+      pdf.addImage(imgData, 'JPEG', posX, posY, renderW, renderH);
+    }
+
+    printLayout.classList.remove('pdf-export-mode');
+
+    const empName = (document.getElementById('emp-name')?.value.trim() || 'Tutor').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const periodStart = document.getElementById('period-start')?.value || 'Start';
+    const periodEnd = document.getElementById('period-end')?.value || 'End';
+    const filename = `Timesheet_${empName}_${periodStart}_to_${periodEnd}.pdf`;
+
+    const dataUriString = pdf.output('datauristring');
+    const base64Data = dataUriString.split(',')[1];
+    const blob = pdf.output('blob');
+
+    return {
+      pdf,
+      blob,
+      filename,
+      base64Data,
+      dataUriString
+    };
+  }
+
+  // Direct PDF Downloader
+  async function downloadTimesheetPDFDirectly() {
+    if (!timesheetState.weeks || timesheetState.weeks.length === 0) {
+      alert('Please select a valid reporting period containing at least one weekday before downloading the PDF.');
+      return;
+    }
+    const downloadBtns = [
+      document.getElementById('btn-download-pdf'),
+      document.getElementById('btn-download-copy-pdf'),
+      document.getElementById('btn-download-pdf-footer')
+    ].filter(Boolean);
+
+    const origTexts = downloadBtns.map(b => b.innerHTML);
+    downloadBtns.forEach(b => {
+      b.disabled = true;
+      b.innerHTML = '<span class="btn-spinner"></span> Generating PDF...';
+    });
+
+    try {
+      const pdfDoc = await generateTimesheetPDFDocument();
+      pdfDoc.pdf.save(pdfDoc.filename);
+    } catch (err) {
+      console.error('Direct PDF export error, falling back to print dialog:', err);
+      generateTimesheetPDF();
+    } finally {
+      downloadBtns.forEach((b, idx) => {
+        b.disabled = false;
+        b.innerHTML = origTexts[idx];
+      });
+      if (window.lucide) {
+        lucide.createIcons();
+      }
     }
   }
 
@@ -1903,3 +2159,350 @@ document.addEventListener('DOMContentLoaded', () => {
   // Initial build of print layout so it is always pre-rendered in DOM
   buildPrintLayout();
 });
+
+// Multi-page PDF / Print Layout Generator — 1:1 Visual App Mirror with All Weeks Visible
+function buildPrintLayout() {
+  syncSignatureData();
+  const printLayout = document.getElementById('print-layout');
+  if (!printLayout) return;
+
+  const empName = document.getElementById('emp-name')?.value.trim() || 'Student Tutor';
+  const empEmail = document.getElementById('emp-email')?.value.trim() || localStorage.getItem(TUTOR_STORAGE_KEYS.EMAIL) || '';
+  const empId = document.getElementById('emp-id')?.value.trim() || 'N/A';
+  const position = document.getElementById('emp-position')?.value.trim() || 'Tutor';
+  const dept = document.getElementById('emp-dept')?.value.trim() || 'Success Center';
+  const periodStart = document.getElementById('period-start')?.value || '';
+  const periodEnd = document.getElementById('period-end')?.value || '';
+  const periodDisplay = (periodStart && periodEnd) 
+    ? `${formatDateString(periodStart)} – ${formatDateString(periodEnd)}`
+    : 'Not Specified';
+
+  const validWeeks = (timesheetState.weeks || []).filter(w => Array.isArray(w) && w.length > 0);
+  if (validWeeks.length === 0) {
+    printLayout.innerHTML = '';
+    return;
+  }
+
+  // Calculate totals for all weeks
+  let weekSums = [];
+  let grandTotal = 0;
+  validWeeks.forEach(week => {
+    let wSum = 0;
+    week.forEach(day => {
+      wSum += (Number(day.hours) || 0);
+    });
+    weekSums.push(wSum);
+    grandTotal += wSum;
+  });
+
+  const employeeSig = timesheetState.signatures.employee;
+  const supervisorSig = timesheetState.signatures.supervisor;
+  const payrollSig = timesheetState.signatures.payroll;
+  const employeeSigDate = timesheetState.signatureDates.employee;
+  const supervisorSigDate = timesheetState.signatureDates.supervisor;
+  const payrollSigDate = timesheetState.signatureDates.payroll;
+
+  const totalWeeks = validWeeks.length;
+  let html = '<div class="pdf-document-root">';
+
+  validWeeks.forEach((week, wIdx) => {
+    const weekNum = wIdx + 1;
+    const weekTotal = weekSums[wIdx] || 0;
+    const firstDayDate = week[0]?.date ? formatDateString(week[0].date) : '';
+    const lastDayDate = week[week.length - 1]?.date ? formatDateString(week[week.length - 1].date) : '';
+    const weekDateRange = (firstDayDate && lastDayDate && firstDayDate !== lastDayDate)
+      ? `${firstDayDate} – ${lastDayDate}`
+      : (firstDayDate || `Week ${weekNum}`);
+    const isFirstPage = (wIdx === 0);
+    const isLastPage = (wIdx === totalWeeks - 1);
+
+    // Tab pills row showing all weeks
+    let pillsHtml = '';
+    validWeeks.forEach((_, pIdx) => {
+      const pSum = weekSums[pIdx] || 0;
+      const isActive = (pIdx === wIdx);
+      pillsHtml += `
+        <div class="pdf-tab-pill ${isActive ? 'active' : ''}">
+          <span>Week ${pIdx + 1}</span>
+          <span class="pdf-tab-pill-badge">${pSum.toFixed(1)}h</span>
+        </div>
+      `;
+    });
+
+    // Build table rows
+    let rowsHtml = '';
+    week.forEach((day, dIdx) => {
+      const formattedDate = day.date ? formatDateString(day.date) : '';
+      const in1Formatted = formatTime12Hour(day.in1);
+      const out1Formatted = formatTime12Hour(day.out1);
+      const in2Formatted = formatTime12Hour(day.in2);
+      const out2Formatted = formatTime12Hour(day.out2);
+      const hoursStr = (Number(day.hours) || 0).toFixed(1);
+      const student = escapeHtml(day.studentName || '');
+      const assignment = escapeHtml(day.assignment || '');
+      const notes = escapeHtml(day.notes || '');
+
+      let weeklyCell = '';
+      if (dIdx === 0) {
+        weeklyCell = `
+          <td rowspan="${week.length}" class="pdf-weekly-total-cell">
+            <div class="pdf-weekly-badge">
+              ${weekTotal.toFixed(1)}
+            </div>
+          </td>
+        `;
+      }
+
+      rowsHtml += `
+        <tr>
+          <td class="pdf-cell-date">
+            <div class="pdf-date-day">${day.dayName}</div>
+            <div class="pdf-date-val">${formattedDate}</div>
+          </td>
+          <td class="pdf-shift-cell">
+            <div class="pdf-shift-box ${!in1Formatted ? 'empty' : ''}">${in1Formatted || '&nbsp;'}</div>
+          </td>
+          <td class="pdf-shift-cell">
+            <div class="pdf-shift-box ${!out1Formatted ? 'empty' : ''}">${out1Formatted || '&nbsp;'}</div>
+          </td>
+          <td class="pdf-shift-cell">
+            <div class="pdf-shift-box ${!in2Formatted ? 'empty' : ''}">${in2Formatted || '&nbsp;'}</div>
+          </td>
+          <td class="pdf-shift-cell">
+            <div class="pdf-shift-box ${!out2Formatted ? 'empty' : ''}">${out2Formatted || '&nbsp;'}</div>
+          </td>
+          <td class="pdf-hours-cell">
+            <div class="pdf-daily-pill">${hoursStr}</div>
+          </td>
+          ${weeklyCell}
+          <td class="pdf-text-cell">
+            <div class="pdf-text-box ${!student ? 'placeholder' : ''}">${student || 'Enter student name or ID...'}</div>
+          </td>
+          <td class="pdf-text-cell">
+            <div class="pdf-text-box ${!assignment ? 'placeholder' : ''}">${assignment || 'Enter skills or assignments...'}</div>
+          </td>
+          <td class="pdf-text-cell">
+            <div class="pdf-text-box ${!notes ? 'placeholder' : ''}">${notes || 'Enter progress notes...'}</div>
+          </td>
+        </tr>
+      `;
+    });
+
+    html += `
+      <div class="pdf-week-page" id="pdf-page-week-${weekNum}">
+        <div>
+          <!-- Top App Brand Navigation -->
+          <div class="pdf-nav-bar">
+            <div class="pdf-nav-brand">
+              <img src="logo-192.png" alt="Logo" class="pdf-nav-logo">
+              <div class="pdf-nav-text">
+                <h1>Success Center</h1>
+                <span>Digital Timesheet</span>
+              </div>
+            </div>
+            <div class="pdf-page-indicator">
+              WEEK ${weekNum} OF ${totalWeeks} &bull; ${escapeHtml(empName)}
+            </div>
+          </div>
+
+          ${isFirstPage ? `
+            <!-- Hero Section -->
+            <div class="pdf-hero-section">
+              <h2 class="pdf-hero-title">Monthly <span>Timesheet</span></h2>
+              <p class="pdf-hero-subtitle">Track and record your working hours and sessions.</p>
+            </div>
+
+            <!-- Two Glass Cards: Tutor Info + Reporting Period -->
+            <div class="pdf-cards-grid">
+              <!-- Tutor Information Card -->
+              <div class="pdf-glass-card">
+                <div class="pdf-section-label">
+                  <i data-lucide="user"></i> Tutor Information
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <span class="pdf-label-mono">Tutor Name</span>
+                    <div class="pdf-input-box">${escapeHtml(empName)}</div>
+                  </div>
+                  <div>
+                    <span class="pdf-label-mono">Tutor Email</span>
+                    <div class="pdf-input-box">${escapeHtml(empEmail || 'N/A')}</div>
+                  </div>
+                  <div>
+                    <span class="pdf-label-mono">Tutor ID</span>
+                    <div class="pdf-input-box">${escapeHtml(empId)}</div>
+                  </div>
+                  <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+                    <div>
+                      <span class="pdf-label-mono">Position</span>
+                      <div class="pdf-input-box readonly-box">${escapeHtml(position)}</div>
+                    </div>
+                    <div>
+                      <span class="pdf-label-mono">Department</span>
+                      <div class="pdf-input-box readonly-box">${escapeHtml(dept)}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Reporting Period Card -->
+              <div class="pdf-glass-card">
+                <div class="pdf-section-label">
+                  <i data-lucide="calendar-range"></i> Reporting Period
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <div>
+                    <span class="pdf-label-mono">Start Date</span>
+                    <div class="pdf-input-box">${periodStart ? formatDisplayDate(periodStart) : 'Not specified'}</div>
+                  </div>
+                  <div>
+                    <span class="pdf-label-mono">End Date</span>
+                    <div class="pdf-input-box">${periodEnd ? formatDisplayDate(periodEnd) : 'Not specified'}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ` : `
+            <!-- Compact Meta Bar for Subsequent Pages -->
+            <div class="pdf-subpage-header">
+              <div>
+                <span style="font-weight: 600; color: #475569;">Tutor:</span>
+                <strong>${escapeHtml(empName)}</strong> <span style="color: #64748b;">(ID: ${escapeHtml(empId)})</span>
+              </div>
+              <div>
+                <span style="font-weight: 600; color: #475569;">Reporting Period:</span>
+                <strong>${periodDisplay}</strong>
+              </div>
+              <div>
+                <span style="font-weight: 600; color: #475569;">Department:</span>
+                <strong>${escapeHtml(dept)}</strong>
+              </div>
+            </div>
+          `}
+
+          <!-- Main Spreadsheet Card for This Week -->
+          <div class="pdf-table-card">
+            <!-- Week Tabs Header -->
+            <div class="pdf-tab-header">
+              <div class="pdf-tab-pills-row">
+                ${pillsHtml}
+              </div>
+              <div class="pdf-week-start-date">
+                <i data-lucide="calendar" style="width: 13px; height: 13px; color: #4f46e5;"></i>
+                <span>Week Start Date: <strong>${weekDateRange}</strong></span>
+              </div>
+            </div>
+
+            <!-- Spreadsheet Table -->
+            <table class="pdf-table">
+              <thead>
+                <tr>
+                  <th style="width: 7.5%;">Date</th>
+                  <th style="width: 5%;">In</th>
+                  <th style="width: 5%;">Out</th>
+                  <th style="width: 5%;">In</th>
+                  <th style="width: 5%;">Out</th>
+                  <th style="width: 6.5%;">Daily Hours</th>
+                  <th style="width: 6.8%;">Weekly Total</th>
+                  <th style="width: 18%;">Student Name / ID</th>
+                  <th style="width: 20.6%;">Skills / Assignments Worked On</th>
+                  <th style="width: 20.6%;">Progress Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml}
+              </tbody>
+            </table>
+
+            <!-- Weekly Total Footer -->
+            <div class="pdf-week-footer">
+              <span class="pdf-week-footer-label">Weekly Total</span>
+              <span class="pdf-week-footer-value">${weekTotal.toFixed(1)} Hours</span>
+            </div>
+          </div>
+        </div>
+
+        ${isLastPage ? `
+          <!-- Bottom Row on Final Page: Total Hours + 3 Signatures -->
+          <div>
+            <div class="pdf-bottom-row">
+              <!-- Total Hours Card -->
+              <div class="pdf-total-hours-card">
+                <div class="pdf-total-hours-icon">
+                  <i data-lucide="trending-up" style="width: 1.25rem; height: 1.25rem;"></i>
+                </div>
+                <div>
+                  <span class="pdf-label-mono" style="color: #4f46e5; margin-bottom: 2px;">Total Hours This Period</span>
+                  <div style="font-family: var(--font-display), sans-serif; font-size: 1.45rem; font-weight: 800; color: #0f172a; line-height: 1.1;">
+                    ${grandTotal.toFixed(1)} <span style="font-size: 0.85rem; font-weight: 600; color: #64748b;">Hours</span>
+                  </div>
+                  <div style="font-size: 10px; color: #64748b; margin-top: 2px;">Reporting: ${periodDisplay}</div>
+                </div>
+              </div>
+
+              <!-- Tutor Signature Card -->
+              <div class="pdf-sig-card">
+                <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
+                  <i data-lucide="edit-3"></i> Tutor Signature
+                </div>
+                <div class="pdf-sig-canvas-box">
+                  ${employeeSig ? `<img src="${employeeSig}" class="pdf-sig-img" alt="Tutor Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
+                </div>
+                <div class="pdf-sig-date-row">
+                  <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
+                  <strong style="color: #0f172a;">${employeeSigDate ? formatDateString(employeeSigDate) : '________________'}</strong>
+                </div>
+              </div>
+
+              <!-- Supervisor Signature Card -->
+              <div class="pdf-sig-card">
+                <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
+                  <i data-lucide="user-check"></i> Supervisor Signature
+                </div>
+                <div class="pdf-sig-canvas-box">
+                  ${supervisorSig ? `<img src="${supervisorSig}" class="pdf-sig-img" alt="Supervisor Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
+                </div>
+                <div class="pdf-sig-date-row">
+                  <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
+                  <strong style="color: #0f172a;">${supervisorSigDate ? formatDateString(supervisorSigDate) : '________________'}</strong>
+                </div>
+              </div>
+
+              <!-- Payroll Signature Card -->
+              <div class="pdf-sig-card">
+                <div class="pdf-section-label" style="font-size: 11.5px; margin-bottom: 4px;">
+                  <i data-lucide="shield-check"></i> Payroll Signature
+                </div>
+                <div class="pdf-sig-canvas-box">
+                  ${payrollSig ? `<img src="${payrollSig}" class="pdf-sig-img" alt="Payroll Signature">` : '<span style="font-size: 11px; color: #94a3b8; font-style: italic;">Sign here</span>'}
+                </div>
+                <div class="pdf-sig-date-row">
+                  <span class="pdf-label-mono" style="margin-bottom: 0;">Date Signed</span>
+                  <strong style="color: #0f172a;">${payrollSigDate ? formatDateString(payrollSigDate) : '________________'}</strong>
+                </div>
+              </div>
+            </div>
+
+            <!-- Footer Note -->
+            <div class="pdf-doc-footer-note">
+              <i data-lucide="lock" style="width: 11px; height: 11px;"></i>
+              <span>Your timesheet will be reviewed before final approval &bull; Livingstone College Student Success Center</span>
+            </div>
+          </div>
+        ` : `
+          <!-- Page Number on Intermediate Pages -->
+          <div style="font-size: 10px; color: #94a3b8; text-align: right; padding-top: 4px;">
+            Page ${weekNum} of ${totalWeeks} &bull; Livingstone College Student Success Center
+          </div>
+        `}
+      </div>
+    `;
+  });
+
+  html += '</div>';
+
+  printLayout.innerHTML = html;
+  if (window.lucide) {
+    lucide.createIcons();
+  }
+}
