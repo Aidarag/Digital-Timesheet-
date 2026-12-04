@@ -9,7 +9,7 @@ let timesheetState = {
   tutorId: '',
   periodStart: '',
   periodEnd: '',
-  weeks: [], // Array of weeks, each containing weekdays (Monday to Friday) within the reporting period
+  weeks: [], // Array of weeks, each containing Mon-Sat working days (Sundays excluded) within the reporting period
   entriesByDate: {}, // Preserved daily entries keyed by YYYY-MM-DD so date range changes retain matching hours
   signatures: {
     employee: '',
@@ -243,8 +243,8 @@ function generateWeeksForPeriod(startStr, endStr, entriesByDate) {
 
   while (cursor <= endDate) {
     const dow = cursor.getDay();
-    // Weekdays only (Mon=1 .. Fri=5)
-    if (dow >= 1 && dow <= 5) {
+    // Working days only (Mon=1 .. Sat=6, Sundays excluded)
+    if (dow >= 1 && dow <= 6) {
       const weekKey = getMondayKey(cursor);
       if (weekKey !== currentWeekKey) {
         currentWeek = [];
@@ -274,7 +274,7 @@ function initDefaultReportingPeriod() {
 
 function createEmptyWeek() {
   const days = [];
-  for (let dow = 1; dow <= 5; dow++) {
+  for (let dow = 1; dow <= 6; dow++) {
     days.push({
       dayName: WEEKDAY_NAMES_SHORT[dow],
       dayNameFull: WEEKDAY_NAMES_FULL[dow],
@@ -652,7 +652,7 @@ function renderDailyRows() {
     if (startDate && endDate) {
       emptyMessage = endDate < startDate
         ? 'End Date must be on or after Start Date.'
-        : 'No weekdays (Mon–Fri) fall within the selected reporting period.';
+        : 'No working days (Mon–Sat) fall within the selected reporting period.';
     }
     const emptyTr = document.createElement('tr');
     emptyTr.innerHTML = `<td colspan="10" style="padding: 24px 16px; text-align: center; color: var(--text-medium); font-size: 13px;">${emptyMessage}</td>`;
@@ -1176,12 +1176,12 @@ function restoreSavedTimesheet() {
       lastSaved: saved.lastSaved
     };
     
-    // Preserve any legacy week entries into entriesByDate and remove weekend rows
+    // Preserve any legacy week entries into entriesByDate and exclude Sundays only
     timesheetState.weeks = timesheetState.weeks
       .map(week => {
         if (!Array.isArray(week)) return [];
         week.forEach(day => syncDayToEntriesMap(day));
-        return week.filter(d => d.dayName !== 'Sun' && d.dayNameFull !== 'Sunday' && d.dayName !== 'Sat' && d.dayNameFull !== 'Saturday');
+        return week.filter(d => d.dayName !== 'Sun' && d.dayNameFull !== 'Sunday');
       })
       .filter(week => week.length > 0);
     
@@ -1655,9 +1655,9 @@ document.addEventListener('DOMContentLoaded', () => {
       const mondayKey = getMondayKey(anchorDate);
       const nextMonday = parseLocalDate(mondayKey);
       nextMonday.setDate(nextMonday.getDate() + 7);
-      const nextFriday = new Date(nextMonday);
-      nextFriday.setDate(nextMonday.getDate() + 4);
-      endInput.value = toISODate(nextFriday);
+      const nextSaturday = new Date(nextMonday);
+      nextSaturday.setDate(nextMonday.getDate() + 5);
+      endInput.value = toISODate(nextSaturday);
       syncTimesheetWithPeriod({ selectLastWeek: true });
       scheduleAutoSave();
       return;
@@ -2243,7 +2243,7 @@ ${tutorEmail}`;
   // Direct PDF Downloader
   async function downloadTimesheetPDFDirectly() {
     if (!timesheetState.weeks || timesheetState.weeks.length === 0) {
-      alert('Please select a valid reporting period containing at least one weekday before downloading the PDF.');
+      alert('Please select a valid reporting period containing at least one working day (Mon–Sat) before downloading the PDF.');
       return;
     }
     const downloadBtns = [
