@@ -21,7 +21,9 @@ let timesheetState = {
     supervisor: '',
     payroll: ''
   },
-  isSubmitted: false
+  isSubmitted: false,
+  stagingMode: null,
+  sourceArchiveKey: null
 };
 
 // Persistent Tutor Profile Storage Keys (kept across all entries & browser sessions)
@@ -135,13 +137,27 @@ function hasDayEntryData(day) {
   );
 }
 
+function normalizeIsoDateString(dateStr) {
+  if (!dateStr) return '';
+  if (parseLocalDate(dateStr)) return dateStr;
+  const slashMatch = String(dateStr).match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (slashMatch) {
+    const candidate = `${slashMatch[3]}-${slashMatch[1]}-${slashMatch[2]}`;
+    if (parseLocalDate(candidate)) return candidate;
+  }
+  return '';
+}
+
 function syncDayToEntriesMap(day) {
   if (!day || !day.date) return;
+  const normalizedDate = normalizeIsoDateString(day.date);
+  if (!normalizedDate) return;
+  day.date = normalizedDate;
   if (!timesheetState.entriesByDate || typeof timesheetState.entriesByDate !== 'object') {
     timesheetState.entriesByDate = {};
   }
   if (hasDayEntryData(day)) {
-    timesheetState.entriesByDate[day.date] = {
+    timesheetState.entriesByDate[normalizedDate] = {
       in1: day.in1 || '',
       out1: day.out1 || '',
       in2: day.in2 || '',
@@ -153,19 +169,31 @@ function syncDayToEntriesMap(day) {
       notes: day.notes || ''
     };
   } else {
-    delete timesheetState.entriesByDate[day.date];
+    delete timesheetState.entriesByDate[normalizedDate];
   }
 }
 
-function syncEntriesMapFromWeeks() {
+function syncEntriesMapFromWeeks(options = {}) {
   if (!timesheetState.entriesByDate || typeof timesheetState.entriesByDate !== 'object') {
     timesheetState.entriesByDate = {};
   }
-  if (!Array.isArray(timesheetState.weeks)) return;
-  timesheetState.weeks.forEach(week => {
-    if (!Array.isArray(week)) return;
-    week.forEach(day => syncDayToEntriesMap(day));
-  });
+  const activeDates = new Set();
+  if (Array.isArray(timesheetState.weeks)) {
+    timesheetState.weeks.forEach(week => {
+      if (!Array.isArray(week)) return;
+      week.forEach(day => {
+        syncDayToEntriesMap(day);
+        if (day && day.date) activeDates.add(day.date);
+      });
+    });
+  }
+  if (options.pruneOutOfRange) {
+    Object.keys(timesheetState.entriesByDate).forEach(dateKey => {
+      if (!activeDates.has(dateKey)) {
+        delete timesheetState.entriesByDate[dateKey];
+      }
+    });
+  }
 }
 
 function createDayEntry(dateObj, savedEntry) {
@@ -302,6 +330,9 @@ function updateDailyHours(weekIndex, dayIndex) {
   
   // Recalculate and update UI labels
   recalculateTotals();
+  if (typeof buildPrintLayout === 'function') {
+    buildPrintLayout();
+  }
 }
 
 function recalculateTotals() {
@@ -942,13 +973,37 @@ function saveTimesheetArchives(archives) {
   }
 }
 
-function upsertTimesheetArchive(state) {
+function getArchiveKey(state) {
+  const tutorKey = (state.employeeEmail || state.employeeName || 'Tutor').trim().toLowerCase();
+  const startKey = state.periodStart || 'current';
+  const endKey = state.periodEnd || 'open';
+  return `${tutorKey}__${startKey}__${endKey}`;
+}
+
+function upsertTimesheetArchive(state, options = {}) {
   const archives = getTimesheetArchives();
   const tutorKey = (state.employeeEmail || state.employeeName || 'Tutor').trim().toLowerCase();
-  const periodKey = state.periodStart || 'current';
-  const archiveKey = `${tutorKey}__${periodKey}`;
+  const legacyKey = `${tutorKey}__${state.periodStart || 'current'}`;
+  let archiveKey = getArchiveKey(state);
   
   const monthLabel = getPeriodMonthLabel(state.periodStart);
+  const cleanData = JSON.parse(JSON.stringify(state));
+  cleanData.stagingMode = null;
+  cleanData.sourceArchiveKey = null;
+
+  let existingIdx = -1;
+  if (options.sourceArchiveKey) {
+    existingIdx = archives.findIndex(a => a.archiveKey === options.sourceArchiveKey);
+  }
+  if (existingIdx < 0 && !options.createNewCopy) {
+    existingIdx = archives.findIndex(a =>
+      a.archiveKey === archiveKey ||
+      (a.archiveKey === legacyKey && (!a.periodEnd || a.periodEnd === state.periodEnd))
+    );
+  }
+  if (options.createNewCopy && archives.some(a => a.archiveKey === archiveKey)) {
+    archiveKey = `${archiveKey}__${Date.now()}`;
+  }
   
   const record = {
     archiveKey,
@@ -961,10 +1016,9 @@ function upsertTimesheetArchive(state) {
     totalHours: state.totalHours || 0,
     isSubmitted: state.isSubmitted || false,
     lastSaved: state.lastSaved || new Date().toISOString(),
-    data: JSON.parse(JSON.stringify(state))
+    data: cleanData
   };
   
-  const existingIdx = archives.findIndex(a => a.archiveKey === archiveKey);
   if (existingIdx >= 0) {
     archives[existingIdx] = record;
   } else {
@@ -976,9 +1030,10 @@ function upsertTimesheetArchive(state) {
   }
   
   saveTimesheetArchives(archives);
+  return archiveKey;
 }
 
-function executeAutoSave() {
+function executeAutoSave(options = {}) {
   clearTimeout(autoSaveDebounceTimer);
   
   timesheetState.employeeName = document.getElementById('emp-name')?.value.trim() || timesheetState.employeeName || '';
@@ -994,7 +1049,7 @@ function executeAutoSave() {
   timesheetState.signatureDates.payroll = document.getElementById('date-payroll')?.value || timesheetState.signatureDates.payroll || '';
   
   syncSignatureData();
-  syncEntriesMapFromWeeks();
+  syncEntriesMapFromWeeks({ pruneOutOfRange: Boolean(options.commitArchive) });
   
   let totalHours = 0;
   if (timesheetState.weeks) {
@@ -1012,16 +1067,31 @@ function executeAutoSave() {
   }
   
   try {
-    localStorage.setItem(STORAGE_KEYS.CURRENT_TIMESHEET, JSON.stringify(timesheetState));
-    
     if (timesheetState.employeeEmail) saveTutorEmail(timesheetState.employeeEmail);
     if (timesheetState.employeeName) localStorage.setItem(STORAGE_KEYS.TUTOR_NAME, timesheetState.employeeName);
     if (timesheetState.tutorId) localStorage.setItem(STORAGE_KEYS.TUTOR_ID, timesheetState.tutorId);
     
-    upsertTimesheetArchive(timesheetState);
+    const shouldCommitArchive = !timesheetState.stagingMode || Boolean(options.commitArchive);
+    if (shouldCommitArchive) {
+      const wasReuse = timesheetState.stagingMode === 'reuse';
+      const savedKey = upsertTimesheetArchive(timesheetState, {
+        sourceArchiveKey: timesheetState.sourceArchiveKey,
+        createNewCopy: wasReuse
+      });
+      timesheetState.stagingMode = null;
+      timesheetState.sourceArchiveKey = savedKey;
+    }
+
+    localStorage.setItem(STORAGE_KEYS.CURRENT_TIMESHEET, JSON.stringify(timesheetState));
     
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    setAutoSaveStatus('saved', `Saved (${timeStr})`);
+    if (timesheetState.stagingMode === 'reuse') {
+      setAutoSaveStatus('saved', 'Reusing timesheet (Save Snapshot to archive)');
+    } else if (timesheetState.stagingMode === 'edit') {
+      setAutoSaveStatus('saved', 'Editing timesheet (Save Snapshot to update)');
+    } else {
+      setAutoSaveStatus('saved', `Saved (${timeStr})`);
+    }
   } catch (err) {
     console.warn('Auto-save error:', err);
     setAutoSaveStatus('saved', 'All changes saved');
@@ -1035,9 +1105,9 @@ function restoreCanvasSignatures() {
     const plEl = document.getElementById(cfg.pl);
     if (!canvasEl) return;
     
+    const ctx = canvasEl.getContext('2d');
     const sigData = timesheetState.signatures[cfg.field];
     if (sigData) {
-      const ctx = canvasEl.getContext('2d');
       const img = new Image();
       img.onload = () => {
         ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
@@ -1045,6 +1115,9 @@ function restoreCanvasSignatures() {
         if (plEl) plEl.classList.add('hidden');
       };
       img.src = sigData;
+    } else {
+      ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+      if (plEl) plEl.classList.remove('hidden');
     }
   });
 }
@@ -1061,6 +1134,13 @@ function updateSubmitLockState(isLocked) {
       el.classList.remove('cursor-not-allowed');
     }
   });
+
+  const addWeekBtn = document.getElementById('btn-add-week');
+  if (addWeekBtn) addWeekBtn.disabled = isLocked;
+  const removeWeekBtn = document.getElementById('btn-remove-week');
+  if (removeWeekBtn) {
+    removeWeekBtn.disabled = isLocked || timesheetState.weeks.length <= 1;
+  }
   
   if (unlockBtn) {
     if (isLocked) {
@@ -1090,6 +1170,8 @@ function restoreSavedTimesheet() {
       signatures: saved.signatures || { employee: '', supervisor: '', payroll: '' },
       signatureDates: saved.signatureDates || { employee: '', supervisor: '', payroll: '' },
       isSubmitted: Boolean(saved.isSubmitted),
+      stagingMode: saved.stagingMode || null,
+      sourceArchiveKey: saved.sourceArchiveKey || null,
       submittedAt: saved.submittedAt,
       lastSaved: saved.lastSaved
     };
@@ -1145,10 +1227,16 @@ function restoreSavedTimesheet() {
       updateReportingPeriodDisplay();
     }
     
-    restoreCanvasSignatures();
     updateSubmitLockState(timesheetState.isSubmitted);
+    restoreCanvasSignatures();
     
-    setAutoSaveStatus('saved', '✓ Restored from memory');
+    if (timesheetState.stagingMode === 'reuse') {
+      setAutoSaveStatus('saved', 'Reusing timesheet (Save Snapshot to archive)');
+    } else if (timesheetState.stagingMode === 'edit') {
+      setAutoSaveStatus('saved', 'Editing timesheet (Save Snapshot to update)');
+    } else {
+      setAutoSaveStatus('saved', '✓ Restored from memory');
+    }
     return true;
   } catch (err) {
     console.warn('Error restoring timesheet:', err);
@@ -1167,7 +1255,7 @@ function startNewMonth() {
   );
   if (!proceed) return;
   
-  executeAutoSave();
+  executeAutoSave({ commitArchive: true });
   
   let year;
   let month;
@@ -1196,6 +1284,8 @@ function startNewMonth() {
   timesheetState.signatureDates = { employee: '', supervisor: '', payroll: '' };
   timesheetState.weeks = [];
   timesheetState.entriesByDate = {};
+  timesheetState.stagingMode = null;
+  timesheetState.sourceArchiveKey = null;
   currentWeekIndex = 0;
   
   if (document.getElementById('period-start')) document.getElementById('period-start').value = nextStart;
@@ -1218,7 +1308,7 @@ function startNewMonth() {
   updateSubmitLockState(false);
   syncTimesheetWithPeriod({ resetWeekIndex: true });
   
-  executeAutoSave();
+  executeAutoSave({ commitArchive: true });
   
   const newMonthLabel = getPeriodMonthLabel(nextStart);
   alert(`🎉 Welcome to ${newMonthLabel}!\n\nYour timesheet is ready to edit. You can switch back to previous months anytime from "Saved Months".`);
@@ -1241,12 +1331,12 @@ function openHistoryModal() {
     `;
   } else {
     let html = '';
+    const currentKey = timesheetState.sourceArchiveKey || getArchiveKey(timesheetState);
     const currentTutor = (timesheetState.employeeEmail || timesheetState.employeeName || '').trim().toLowerCase();
-    const currentPeriod = timesheetState.periodStart || 'current';
-    const currentKey = `${currentTutor}__${currentPeriod}`;
+    const legacyCurrentKey = `${currentTutor}__${timesheetState.periodStart || 'current'}`;
     
     archives.forEach((item, idx) => {
-      const isCurrent = (item.archiveKey === currentKey);
+      const isCurrent = (item.archiveKey === currentKey) || (item.archiveKey === legacyCurrentKey && (!item.periodEnd || item.periodEnd === timesheetState.periodEnd));
       const formattedSavedDate = new Date(item.lastSaved).toLocaleString([], {
         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
       });
@@ -1272,7 +1362,10 @@ function openHistoryModal() {
           <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
             <div class="history-badge-hours">${hoursNum} hrs</div>
             <button type="button" class="btn-primary btn-load-archive" data-index="${idx}" style="padding: 6px 12px; font-size: 12px;">
-              ${isCurrent ? 'Viewing' : 'Load & Edit'}
+              ${(isCurrent && !timesheetState.isSubmitted) ? 'Viewing' : 'Load & Edit'}
+            </button>
+            <button type="button" class="btn-secondary btn-reuse-archive" data-index="${idx}" style="padding: 6px 11px; font-size: 12px;" title="Reuse as a new editable timesheet without overwriting this saved copy">
+              Reuse
             </button>
             <button type="button" class="btn-secondary btn-delete-archive" data-index="${idx}" style="padding: 6px 10px; font-size: 12px; color: #ef4444;" title="Delete this saved timesheet">
               <i data-lucide="trash-2" style="width: 13px; height: 13px;"></i>
@@ -1293,6 +1386,13 @@ function openHistoryModal() {
       loadArchiveByIndex(idx);
     });
   });
+
+  container.querySelectorAll('.btn-reuse-archive').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const idx = parseInt(e.currentTarget.getAttribute('data-index'), 10);
+      reuseArchiveByIndex(idx);
+    });
+  });
   
   container.querySelectorAll('.btn-delete-archive').forEach(btn => {
     btn.addEventListener('click', (e) => {
@@ -1307,12 +1407,36 @@ function loadArchiveByIndex(idx) {
   const selected = archives[idx];
   if (!selected || !selected.data) return;
   
-  timesheetState = JSON.parse(JSON.stringify(selected.data));
+  const loaded = JSON.parse(JSON.stringify(selected.data));
+  loaded.isSubmitted = false;
+  loaded.stagingMode = 'edit';
+  loaded.sourceArchiveKey = selected.archiveKey;
+
+  timesheetState = loaded;
   localStorage.setItem(STORAGE_KEYS.CURRENT_TIMESHEET, JSON.stringify(timesheetState));
   
   restoreSavedTimesheet();
   document.getElementById('modal-history').classList.add('hidden');
-  alert(`✓ Loaded timesheet for ${selected.monthLabel} (${selected.employeeName}). You can edit it now.`);
+}
+
+function reuseArchiveByIndex(idx) {
+  const archives = getTimesheetArchives();
+  const selected = archives[idx];
+  if (!selected || !selected.data) return;
+
+  const reused = JSON.parse(JSON.stringify(selected.data));
+  reused.isSubmitted = false;
+  delete reused.submittedAt;
+  reused.signatures = { employee: '', supervisor: '', payroll: '' };
+  reused.signatureDates = { employee: '', supervisor: '', payroll: '' };
+  reused.stagingMode = 'reuse';
+  reused.sourceArchiveKey = null;
+
+  timesheetState = reused;
+  localStorage.setItem(STORAGE_KEYS.CURRENT_TIMESHEET, JSON.stringify(timesheetState));
+
+  restoreSavedTimesheet();
+  document.getElementById('modal-history').classList.add('hidden');
 }
 
 function deleteArchiveByIndex(idx) {
@@ -1337,7 +1461,7 @@ function startNewTutor() {
   );
   if (!proceed) return;
   
-  executeAutoSave();
+  executeAutoSave({ commitArchive: true });
   
   timesheetState = {
     employeeName: '',
@@ -1349,7 +1473,9 @@ function startNewTutor() {
     entriesByDate: {},
     signatures: { employee: '', supervisor: '', payroll: '' },
     signatureDates: { employee: '', supervisor: '', payroll: '' },
-    isSubmitted: false
+    isSubmitted: false,
+    stagingMode: null,
+    sourceArchiveKey: null
   };
   
   if (document.getElementById('emp-name')) document.getElementById('emp-name').value = '';
@@ -1382,7 +1508,7 @@ function startNewTutor() {
 }
 
 function saveDraft() {
-  executeAutoSave();
+  executeAutoSave({ commitArchive: true });
   alert('Timesheet snapshot saved to memory! All changes are continuously auto-saved.');
 }
 
@@ -1628,6 +1754,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Unlock / Edit Timesheet button
   document.getElementById('btn-unlock-form')?.addEventListener('click', () => {
+    if (!timesheetState.stagingMode) {
+      timesheetState.stagingMode = 'edit';
+      timesheetState.sourceArchiveKey = timesheetState.sourceArchiveKey || getArchiveKey(timesheetState);
+    }
     updateSubmitLockState(false);
     executeAutoSave();
     alert('Timesheet unlocked! You can now edit any hours, dates, or notes.');
@@ -1841,7 +1971,7 @@ ${tutorEmail}`;
       // 4. CONFIRM SUBMISSION ONLY AFTER SUCCESSFUL SEND
       timesheetState.isSubmitted = true;
       timesheetState.submittedAt = result.timestamp || new Date().toISOString();
-      executeAutoSave();
+      executeAutoSave({ commitArchive: true });
 
       // Switch to Confirmed Submission View
       const finalizeView = document.getElementById('modal-finalize-view');
@@ -1944,7 +2074,7 @@ ${tutorEmail}`;
 
     // Lock inputs and save submitted state
     updateSubmitLockState(true);
-    executeAutoSave();
+    executeAutoSave({ commitArchive: true });
 
     // Make sure modal-tutor-email is populated and unlocked
     const modalEmailInput = document.getElementById('modal-tutor-email');
